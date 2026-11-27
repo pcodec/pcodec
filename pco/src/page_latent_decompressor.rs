@@ -87,13 +87,14 @@ impl<L: Latent> PageLatentDecompressor<L> {
   }
 
   // This implementation handles only a full batch, but is faster.
+  // Returns the total number of offset bits in the batch.
   #[inline(never)]
   unsafe fn read_full_ans_symbols(
     &mut self,
     reader: &mut BitReader,
     cld: &ChunkLatentDecompressor<L>,
     scratch: &mut LatentDecompressorScratch,
-  ) {
+  ) -> Bitlen {
     // At each iteration, this loads a single u64 and has all ANS decoders
     // read a single symbol from it.
     // Therefore it requires that ANS_INTERLEAVING * MAX_BITS_PER_ANS <= 57.
@@ -142,10 +143,12 @@ impl<L: Latent> PageLatentDecompressor<L> {
     reader.stale_byte_idx = stale_byte_idx;
     reader.bits_past_byte = bits_past_byte;
     self.ans_state_idxs = [state_idx_0, state_idx_1, state_idx_2, state_idx_3];
+    offset_bit_idx
   }
 
   // This implementation handles arbitrary batch size and looks simpler, but is
   // slower, so we only use it at the end of the page.
+  // Returns the total number of offset bits in the batch.
   #[inline(never)]
   unsafe fn read_ans_symbols(
     &mut self,
@@ -153,7 +156,7 @@ impl<L: Latent> PageLatentDecompressor<L> {
     batch_n: usize,
     cld: &ChunkLatentDecompressor<L>,
     scratch: &mut LatentDecompressorScratch,
-  ) {
+  ) -> Bitlen {
     let src = reader.src;
     let scratch_offset_bits_csum = &mut scratch.offset_bits_csum;
     let scratch_offset_bits = &mut scratch.offset_bits;
@@ -184,6 +187,7 @@ impl<L: Latent> PageLatentDecompressor<L> {
     reader.stale_byte_idx = stale_byte_idx;
     reader.bits_past_byte = bits_past_byte;
     self.ans_state_idxs = state_idxs;
+    offset_bit_idx
   }
 
   // If hits a corruption, it returns an error and leaves reader and self unchanged.
@@ -205,11 +209,16 @@ impl<L: Latent> PageLatentDecompressor<L> {
       // exit early because there are no offsets and read_offsets can't deal
       return;
     } else if cld.n_bins > 1 {
-      if batch_n == FULL_BATCH_N {
-        self.read_full_ans_symbols(reader, cld, scratch);
+      let total_offset_bits = if batch_n == FULL_BATCH_N {
+        self.read_full_ans_symbols(reader, cld, scratch)
       } else {
-        self.read_ans_symbols(reader, batch_n, cld, scratch);
+        let total_offset_bits = self.read_ans_symbols(reader, batch_n, cld, scratch);
         scratch.latents.downcast_mut::<L>()[batch_n..].fill(MaybeUninit::new(cld.state_lowers[0]));
+        total_offset_bits
+      };
+      // Bins without offset bits often dominate, so many batches have none.
+      if total_offset_bits == 0 {
+        return;
       }
     } else {
       // We have already set offset bits to the only possible value in scratch
