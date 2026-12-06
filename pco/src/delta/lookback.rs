@@ -204,69 +204,33 @@ pub fn new_window_buffer_and_pos<L: Latent>(
   (res, window_n)
 }
 
-// Decodes `W` adjacent lanes of the batch starting at `lane`, where lane l
-// consists of the elements at indices l, l + lookback, l + 2 * lookback, ...
-// Each lane only depends on itself, so we can carry the lanes' running values
-// in registers.
-#[inline(always)]
-unsafe fn decode_lanes<L: Latent, const W: usize>(
-  lookback: usize,
-  n_rows: usize,
-  lane: usize,
-  latents: &[L],
-  dst: *mut L,
-) {
-  let mut acc: [L; W] = array::from_fn(|w| *dst.add(lane + w).sub(lookback));
-  let mut i = lane;
-  for _ in 0..n_rows {
-    for (w, acc) in acc.iter_mut().enumerate() {
-      *acc = acc.wrapping_add(latents.get_unchecked(i + w).toggle_center());
-      *dst.add(i + w) = *acc;
-    }
-    i += lookback;
-  }
-}
-
-// Decodes the batch when every lookback is the same. This is common, e.g. for
-// interleaved data.
-//
-// In the general loop, every element must wait on the store of the element
-// `lookback` before it, which is slow when the lookback is short. Instead, we
-// decode a few lanes at a time without going through memory.
-//
-// SAFETY: dst must be valid for reads from `lookback` elements before it and
-// for writes of latents.len() elements.
 #[inline(never)]
-unsafe fn decode_with_constant_lookback<L: Latent>(lookback: usize, latents: &[L], dst: *mut L) {
-  let n = latents.len();
-  if lookback >= n {
-    // The batch doesn't depend on itself, so this vectorizes.
-    let prev = slice::from_raw_parts(dst.sub(lookback), n);
-    let dst = slice::from_raw_parts_mut(dst, n);
-    for ((dst, &prev), &latent) in dst.iter_mut().zip(prev).zip(latents) {
-      *dst = latent.toggle_center().wrapping_add(prev);
-    }
-    return;
-  }
+unsafe fn decode_with_constant_lookback_ge_4<L: Latent>(
+  lookback: usize,
+  latents: &[L],
+  start_pos: usize,
+  dst: &mut [L],
+) {
+  const LANES: usize = 4;
 
-  let n_rows = n / lookback;
-  let mut lane = 0;
-  while lane + 4 <= lookback {
-    decode_lanes::<L, 4>(lookback, n_rows, lane, latents, dst);
-    lane += 4;
+  let n = latents.len();
+  let mut i = 0;
+  while i + LANES <= n {
+    let pos = start_pos + i;
+    let (left, right) = dst.split_at_mut_unchecked(pos);
+    for lane in 0..LANES {
+      *right.get_unchecked_mut(lane) = latents
+        .get_unchecked(i + lane)
+        .toggle_center()
+        .wrapping_add(*left.get_unchecked(pos - lookback + lane));
+    }
+    i += LANES;
   }
-  if lane + 2 <= lookback {
-    decode_lanes::<L, 2>(lookback, n_rows, lane, latents, dst);
-    lane += 2;
-  }
-  if lane < lookback {
-    decode_lanes::<L, 1>(lookback, n_rows, lane, latents, dst);
-  }
-  for i in n_rows * lookback..n {
-    *dst.add(i) = latents
+  while i < n {
+    *dst.get_unchecked_mut(start_pos + i) = latents
       .get_unchecked(i)
-      .toggle_center()
-      .wrapping_add(*dst.add(i - lookback));
+      .wrapping_add(dst.get_unchecked(start_pos + i - lookback).toggle_center());
+    i += 1;
   }
 }
 
@@ -312,14 +276,15 @@ pub fn decode<'a, L: Latent>(
   // SAFETY: the buffer was cycled so that start_pos + batch_n is in bounds,
   // and start_pos >= window_n >= lookback, so the lookback can't underflow.
   unsafe {
-    let dst = window_buffer.as_mut_ptr().add(start_pos);
-    if min_lookback == max_lookback && min_lookback > 0 {
-      decode_with_constant_lookback(
+    if min_lookback == max_lookback && min_lookback >= 4 {
+      decode_with_constant_lookback_ge_4(
         min_lookback as usize,
         &latents[..lookbacks.len()],
-        dst,
+        start_pos,
+        window_buffer,
       );
     } else {
+      let dst = window_buffer.as_mut_ptr().add(start_pos);
       for (i, &lookback) in lookbacks.iter().enumerate() {
         let latent = latents.get_unchecked(i).toggle_center();
         let dst = dst.add(i);
@@ -489,6 +454,14 @@ mod micro {
   // Interleaved subsequences: each latent's predecessor sits this far back, so
   // every lookback reaches the same distance into the window.
   const N_SUBSEQS: DeltaLookback = 16;
+
+  #[divan::bench(types = [u8, u16, u32, u64])]
+  fn decode_varied_lookbacks<L: Latent>(bencher: Bencher) {
+    bench_decode::<L>(
+      bencher,
+      vec![1, 1, 3, 5, 8, 13, 21, 34].repeat(BENCH_N / 8),
+    );
+  }
 
   #[divan::bench(types = [u8, u16, u32, u64])]
   fn decode<L: Latent>(bencher: Bencher) {
