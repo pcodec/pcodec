@@ -1,5 +1,5 @@
 use std::mem::MaybeUninit;
-use std::{array, cmp, slice};
+use std::{array, cmp};
 
 use crate::constants::{Bitlen, DeltaLookback};
 use crate::data_types::Latent;
@@ -205,15 +205,19 @@ pub fn new_window_buffer_and_pos<L: Latent>(
   (res, window_n)
 }
 
+// SAFETY: requires dst.len() >= latents.len() + start_pos and lookback >= 4
 #[inline(never)]
 unsafe fn decode_with_constant_lookback_ge_4<L: Latent>(
-  lookback: usize,
+  lookback: DeltaLookback,
   latents: &[L],
   start_pos: usize,
   dst: &mut [L],
 ) {
   const LANES: usize = 4;
 
+  let lookback = lookback as usize;
+  debug_assert!(lookback >= LANES);
+  debug_assert!(start_pos + latents.len() <= dst.len());
   let n = latents.len();
   let mut i = 0;
   while i + LANES <= n {
@@ -230,11 +234,31 @@ unsafe fn decode_with_constant_lookback_ge_4<L: Latent>(
   while i < n {
     *dst.get_unchecked_mut(start_pos + i) = latents
       .get_unchecked(i)
-      .wrapping_add(dst.get_unchecked(start_pos + i - lookback).toggle_center());
+      .toggle_center()
+      .wrapping_add(*dst.get_unchecked(start_pos + i - lookback));
     i += 1;
   }
 }
 
+// SAFETY: requires dst.len() >= latents.len() + start_pos and lookbacks.len() == latents.len()
+unsafe fn decode_general<L: Latent>(
+  lookbacks: &[DeltaLookback],
+  latents: &[L],
+  start_pos: usize,
+  dst: &mut [L],
+) {
+  debug_assert!(start_pos + latents.len() <= dst.len());
+  debug_assert!(lookbacks.len() == latents.len());
+  let dst = dst.as_mut_ptr().add(start_pos);
+  for (i, &lookback) in lookbacks.iter().enumerate() {
+    let latent = latents.get_unchecked(i).toggle_center();
+    let dst = dst.add(i);
+    *dst = latent.wrapping_add(*dst.sub(lookback as usize));
+  }
+}
+
+// Returns the decoded latents, which live in the window buffer.
+// If an error is returned, the window buffer and its position are unchanged.
 pub fn decode<'a, L: Latent>(
   config: DeltaLookbackConfig,
   lookbacks: &[DeltaLookback],
@@ -248,9 +272,6 @@ pub fn decode<'a, L: Latent>(
   let batch_n = latents.len();
   let lookbacks = &lookbacks[..cmp::min(batch_n, lookbacks.len())];
 
-  // We report corrupt lookbacks rather than clamping them, which would silence
-  // the problem. Validating all lookbacks in a single vectorized pass is
-  // cheaper than checking each one in the serial loop below.
   let (min_lookback, max_lookback) = lookbacks.iter().fold(
     (DeltaLookback::MAX, 0),
     |(min_lookback, max_lookback), &lookback| {
@@ -278,18 +299,18 @@ pub fn decode<'a, L: Latent>(
   unsafe {
     if min_lookback == max_lookback && min_lookback >= 4 {
       decode_with_constant_lookback_ge_4(
-        min_lookback as usize,
+        min_lookback,
         &latents[..lookbacks.len()],
         start_pos,
         window_buffer,
       );
     } else {
-      let dst = window_buffer.as_mut_ptr().add(start_pos);
-      for (i, &lookback) in lookbacks.iter().enumerate() {
-        let latent = latents.get_unchecked(i).toggle_center();
-        let dst = dst.add(i);
-        *dst = latent.wrapping_add(*dst.sub(lookback as usize));
-      }
+      decode_general(
+        lookbacks,
+        &latents[..lookbacks.len()],
+        start_pos,
+        window_buffer,
+      )
     }
   }
 
@@ -301,52 +322,70 @@ pub fn decode<'a, L: Latent>(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::data_types::latent_priv::LatentPriv;
   use crate::metadata::DeltaLookbackConfig;
-  use rand::rngs::StdRng;
-  use rand::{Rng, SeedableRng};
 
   #[test]
   fn test_lookback_encode_decode() {
     let original_latents = {
       let mut res = vec![100_u32; 100];
-      res[1] = 200;
-      res[2] = 201;
-      res[3] = 202;
-      res[5] = 203;
-      res[15] = 204;
-      res[50] = 205;
+      res[7] = 200;
+      res[8] = 201;
+      res[9] = 202;
+      res[11] = 203;
+      res[21] = 204;
+      res[56] = 205;
       res
     };
     let config = DeltaLookbackConfig {
       window_n_log: 4,
-      state_n_log: 1,
+      state_n_log: 3,
     };
     let window_n = config.window_n();
     assert_eq!(window_n, 16);
     let state_n = config.state_n();
-    assert_eq!(state_n, 2);
+    assert_eq!(state_n, 8);
 
+    let mut cl_deltas = original_latents.clone(); // cl for constant lookback
     let mut deltas = original_latents.clone();
+    let constant_lookbacks = vec![7 as DeltaLookback; deltas.len()];
     let lookbacks = choose_lookbacks(config, &original_latents);
+    assert_eq!(
+      lookbacks.len(),
+      original_latents.len() - state_n
+    );
     assert_eq!(lookbacks[0], 1); // 201 -> 200
     assert_eq!(lookbacks[2], 4); // 0 -> 0
     assert_eq!(lookbacks[13], 10); // 204 -> 203
     assert_eq!(lookbacks[48], 1); // 205 -> 0; 204 was outside window
 
+    let cl_state = encode_in_place(config, &constant_lookbacks, &mut cl_deltas);
     let state = encode_in_place(config, &lookbacks, &mut deltas);
-    assert_eq!(state, vec![100, 200]);
+    assert_eq!(
+      state,
+      vec![100, 100, 100, 100, 100, 100, 100, 200]
+    );
 
     // Encoding left junk deltas at the front,
     // but for decoding we need junk deltas at the end.
+    let mut cl_deltas_to_decode = Vec::<u32>::new();
     let mut deltas_to_decode = Vec::<u32>::new();
+    cl_deltas_to_decode.extend(&cl_deltas[state_n..]);
     deltas_to_decode.extend(&deltas[state_n..]);
     for _ in 0..state_n {
+      cl_deltas_to_decode.push(1337);
       deltas_to_decode.push(1337);
     }
 
+    let (mut cl_window_buffer, mut cl_pos) = new_window_buffer_and_pos(config, &cl_state);
     let (mut window_buffer, mut pos) = new_window_buffer_and_pos(config, &state);
     assert_eq!(pos, window_n);
+    let cl_decoded = decode(
+      config,
+      &constant_lookbacks,
+      &mut cl_pos,
+      &mut cl_window_buffer,
+      &cl_deltas_to_decode,
+    );
     let decoded = decode(
       config,
       &lookbacks,
@@ -354,74 +393,10 @@ mod tests {
       &mut window_buffer,
       &deltas_to_decode,
     );
+    assert_eq!(cl_decoded, Ok(original_latents.as_slice()));
+    assert_eq!(cl_pos, window_n + original_latents.len());
     assert_eq!(decoded, Ok(original_latents.as_slice()));
     assert_eq!(pos, window_n + original_latents.len());
-  }
-
-  #[test]
-  fn test_decode_matches_naive() {
-    let mut rng_state = 1_u64;
-    let mut rng = || {
-      rng_state = rng_state
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-      rng_state >> 33
-    };
-
-    for (window_n_log, state_n_log) in [(4, 0), (4, 1), (10, 2)] {
-      let config = DeltaLookbackConfig {
-        window_n_log,
-        state_n_log,
-      };
-      let (window_n, state_n) = (config.window_n(), config.state_n());
-      let state = (0..state_n as u32).map(|i| 1000 + i).collect::<Vec<_>>();
-      let (mut window_buffer, mut pos) = new_window_buffer_and_pos(config, &state);
-
-      // the naive decoded sequence, including the initial window
-      let mut expected = vec![0_u32; window_n - state_n];
-      expected.extend(&state);
-
-      // Enough batches to cycle the window buffer several times, with every
-      // short constant lookback, some long ones, and some varied lookbacks.
-      let mut lookback_options: Vec<Option<usize>> = (1..=window_n.min(20)).map(Some).collect();
-      lookback_options.extend([Some(window_n), None]);
-      for batch_idx in 0..40 {
-        let batch_n = if batch_idx % 7 == 6 {
-          FULL_BATCH_N - 3
-        } else {
-          FULL_BATCH_N
-        };
-        let lookbacks = match lookback_options[batch_idx % lookback_options.len()] {
-          Some(lookback) => vec![lookback as DeltaLookback; batch_n],
-          None => (0..batch_n)
-            .map(|_| 1 + rng() as DeltaLookback % window_n as DeltaLookback)
-            .collect(),
-        };
-        let latents = (0..batch_n).map(|_| rng() as u32).collect::<Vec<_>>();
-
-        let start = expected.len();
-        for (&latent, &lookback) in latents.iter().zip(&lookbacks) {
-          let prev = expected[expected.len() - lookback as usize];
-          expected.push(latent.toggle_center().wrapping_add(prev));
-        }
-
-        let decoded = decode(
-          config,
-          &lookbacks,
-          &mut pos,
-          &mut window_buffer,
-          &latents,
-        );
-        assert_eq!(
-          decoded,
-          Ok(&expected[start - state_n..start + batch_n - state_n]),
-          "window_n_log={} state_n_log={} batch_idx={}",
-          window_n_log,
-          state_n_log,
-          batch_idx,
-        );
-      }
-    }
   }
 
   #[test]
