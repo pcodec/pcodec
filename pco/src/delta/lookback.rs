@@ -3,6 +3,7 @@ use std::{array, cmp, slice};
 
 use crate::constants::{Bitlen, DeltaLookback};
 use crate::data_types::Latent;
+use crate::errors::{PcoError, PcoResult};
 use crate::metadata::DeltaLookbackConfig;
 use crate::FULL_BATCH_N;
 
@@ -234,16 +235,13 @@ unsafe fn decode_with_constant_lookback_ge_4<L: Latent>(
   }
 }
 
-// Returns the decoded latents, which live in the window buffer, or None if
-// the lookbacks were corrupt, in which case the window buffer and its position
-// are left unchanged.
 pub fn decode<'a, L: Latent>(
   config: DeltaLookbackConfig,
   lookbacks: &[DeltaLookback],
   window_buffer_pos: &mut usize,
   window_buffer: &'a mut [L],
   latents: &[L],
-) -> Option<&'a [L]> {
+) -> PcoResult<&'a [L]> {
   let (window_n, state_n) = (config.window_n(), config.state_n());
   // Lookbacks can be shorter than latents in the final batch,
   // but we always decompress latents.len() numbers
@@ -263,7 +261,9 @@ pub fn decode<'a, L: Latent>(
     },
   );
   if max_lookback as usize > window_n {
-    return None;
+    return Err(PcoError::corruption(
+      "delta lookback exceeded window n",
+    ));
   }
 
   let mut start_pos = *window_buffer_pos;
@@ -295,7 +295,7 @@ pub fn decode<'a, L: Latent>(
 
   let end_pos = start_pos + batch_n;
   *window_buffer_pos = end_pos;
-  Some(&window_buffer[start_pos - state_n..end_pos - state_n])
+  Ok(&window_buffer[start_pos - state_n..end_pos - state_n])
 }
 
 #[cfg(test)]
@@ -303,6 +303,8 @@ mod tests {
   use super::*;
   use crate::data_types::latent_priv::LatentPriv;
   use crate::metadata::DeltaLookbackConfig;
+  use rand::rngs::StdRng;
+  use rand::{Rng, SeedableRng};
 
   #[test]
   fn test_lookback_encode_decode() {
@@ -352,7 +354,7 @@ mod tests {
       &mut window_buffer,
       &deltas_to_decode,
     );
-    assert_eq!(decoded, Some(original_latents.as_slice()));
+    assert_eq!(decoded, Ok(original_latents.as_slice()));
     assert_eq!(pos, window_n + original_latents.len());
   }
 
@@ -412,7 +414,7 @@ mod tests {
         );
         assert_eq!(
           decoded,
-          Some(&expected[start - state_n..start + batch_n - state_n]),
+          Ok(&expected[start - state_n..start + batch_n - state_n]),
           "window_n_log={} state_n_log={} batch_idx={}",
           window_n_log,
           state_n_log,
@@ -439,7 +441,7 @@ mod tests {
       &mut window_buffer,
       &latents,
     );
-    assert!(decoded.is_none());
+    assert!(decoded.is_err());
   }
 }
 
@@ -455,22 +457,14 @@ mod micro {
   // every lookback reaches the same distance into the window.
   const N_SUBSEQS: DeltaLookback = 16;
 
-  #[divan::bench(types = [u8, u16, u32, u64])]
-  fn decode_varied_lookbacks<L: Latent>(bencher: Bencher) {
-    bench_decode::<L>(
-      bencher,
-      vec![1, 1, 3, 5, 8, 13, 21, 34].repeat(BENCH_N / 8),
-    );
-  }
-
-  #[divan::bench(types = [u8, u16, u32, u64])]
+  #[divan::bench(types = [u8, u16, u32, u64], name = crate::bench_utils::arch_bench_name!("decode_in_place"))]
   fn decode<L: Latent>(bencher: Bencher) {
     bench_decode::<L>(bencher, vec![N_SUBSEQS; BENCH_N]);
   }
 
   /// Lookbacks that vary within each batch, so decoding can't treat them as a
   /// single lookback.
-  #[divan::bench(types = [u8, u16, u32, u64])]
+  #[divan::bench(types = [u8, u16, u32, u64], name = crate::bench_utils::arch_bench_name!("decode_varied"))]
   fn decode_varied<L: Latent>(bencher: Bencher) {
     let lookbacks = uniform_latents::<u32>(4)
       .into_iter()
@@ -498,7 +492,8 @@ mod micro {
             &mut pos,
             &mut window_buffer,
             batch,
-          );
+          )
+          .unwrap();
         }
       });
   }

@@ -60,6 +60,7 @@ force_export!(_FORCE_EXPORT_U8_4, u8, 4);
 force_export!(_FORCE_EXPORT_U16_4, u16, 4);
 force_export!(_FORCE_EXPORT_U32_4, u32, 4);
 force_export!(_FORCE_EXPORT_U32_8, u32, 8);
+force_export!(_FORCE_EXPORT_U64_4, u64, 4);
 force_export!(_FORCE_EXPORT_U64_8, u64, 8);
 
 // this is entirely state - any precomputed information is in the ChunkLatentDecompressor
@@ -245,7 +246,8 @@ impl<L: Latent> PageLatentDecompressor<L> {
       (1..=4, 16) => specialized_read_offsets!(4),
       (1..=4, 32) => specialized_read_offsets!(4),
       (5..=8, 32) => specialized_read_offsets!(8),
-      (1..=8, 64) => specialized_read_offsets!(8),
+      (1..=4, 64) => specialized_read_offsets!(4),
+      (5..=8, 64) => specialized_read_offsets!(8),
       (9..=15, 64) => specialized_read_offsets!(15),
       _ => panic!(
         "[PageLatentDecompressor] {} byte read not supported for {}-bit Latents",
@@ -255,7 +257,8 @@ impl<L: Latent> PageLatentDecompressor<L> {
     }
   }
 
-  // contractually fills scratch.latents with FULL_BATCH_N of the appropriate type
+  // Returns the decoded latents for this batch, which may live in either
+  // scratch.latents or the delta state.
   pub unsafe fn read_batch<'a>(
     &'a mut self,
     reader: &mut BitReader,
@@ -342,7 +345,7 @@ mod micro {
     .unwrap()
   }
 
-  #[divan::bench(types = [u8, u16, u32, u64])]
+  #[divan::bench(types = [u8, u16, u32, u64], name = crate::bench_utils::arch_bench_name!("read_full_ans_symbols"))]
   fn read_full_ans_symbols<L: Latent + 'static>(bencher: Bencher) {
     // Worst case is one symbol per table entry's widest read.
     let src = random_page_body(BENCH_N * ANS_SIZE_LOG as usize);
@@ -394,32 +397,37 @@ mod micro {
       });
   }
 
-  #[divan::bench]
+  #[divan::bench(name = crate::bench_utils::arch_bench_name!("read_offsets_u8_4"))]
   fn read_offsets_u8_4(bencher: Bencher) {
     bench_read_offsets::<u8, 4>(bencher, 8);
   }
 
-  #[divan::bench]
+  #[divan::bench(name = crate::bench_utils::arch_bench_name!("read_offsets_u16_4"))]
   fn read_offsets_u16_4(bencher: Bencher) {
     bench_read_offsets::<u16, 4>(bencher, 16);
   }
 
-  #[divan::bench]
+  #[divan::bench(name = crate::bench_utils::arch_bench_name!("read_offsets_u32_4"))]
   fn read_offsets_u32_4(bencher: Bencher) {
     bench_read_offsets::<u32, 4>(bencher, 20);
   }
 
-  #[divan::bench]
+  #[divan::bench(name = crate::bench_utils::arch_bench_name!("read_offsets_u32_8"))]
   fn read_offsets_u32_8(bencher: Bencher) {
     bench_read_offsets::<u32, 8>(bencher, 32);
   }
 
-  #[divan::bench]
+  #[divan::bench(name = crate::bench_utils::arch_bench_name!("read_offsets_u64_4"))]
+  fn read_offsets_u64_4(bencher: Bencher) {
+    bench_read_offsets::<u64, 4>(bencher, 20);
+  }
+
+  #[divan::bench(name = crate::bench_utils::arch_bench_name!("read_offsets_u64_8"))]
   fn read_offsets_u64_8(bencher: Bencher) {
     bench_read_offsets::<u64, 8>(bencher, 40);
   }
 
-  #[divan::bench]
+  #[divan::bench(name = crate::bench_utils::arch_bench_name!("read_offsets_u64_15"))]
   fn read_offsets_u64_15(bencher: Bencher) {
     bench_read_offsets::<u64, 15>(bencher, 64);
   }
