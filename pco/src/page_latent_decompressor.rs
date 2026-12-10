@@ -201,6 +201,7 @@ impl<L: Latent> PageLatentDecompressor<L> {
     scratch: &mut LatentDecompressorScratch,
   ) {
     assert!(batch_n <= FULL_BATCH_N);
+    let mut bytes_per_offset = cld.bytes_per_offset;
     if batch_n == 0 {
       scratch
         .latents
@@ -216,9 +217,9 @@ impl<L: Latent> PageLatentDecompressor<L> {
         scratch.latents.downcast_mut::<L>()[batch_n..].fill(MaybeUninit::new(cld.state_lowers[0]));
         total_offset_bits
       };
-      // Bins without offset bits often dominate, so many batches have none.
+
       if total_offset_bits == 0 {
-        return;
+        bytes_per_offset = 0;
       }
     } else {
       // We have already set offset bits to the only possible value in scratch
@@ -248,7 +249,7 @@ impl<L: Latent> PageLatentDecompressor<L> {
         )
       };
     }
-    match (cld.bytes_per_offset, L::BITS) {
+    match (bytes_per_offset, L::BITS) {
       (0, _) => (),
       (1..=4, 8) => specialized_read_offsets!(4),
       (1..=4, 16) => specialized_read_offsets!(4),
@@ -258,7 +259,7 @@ impl<L: Latent> PageLatentDecompressor<L> {
       (9..=15, 64) => specialized_read_offsets!(15),
       _ => panic!(
         "[PageLatentDecompressor] {} byte read not supported for {}-bit Latents",
-        cld.bytes_per_offset,
+        bytes_per_offset,
         L::BITS
       ),
     }
