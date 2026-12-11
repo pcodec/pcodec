@@ -42,11 +42,12 @@ fn first_order_decode_consecutive_in_place<L: Latent>(moment: &mut L, latents: &
 
 // used for a single batch, so we mutate the delta moments
 #[inline(never)]
-pub fn decode_in_place<L: Latent>(delta_moments: &mut [L], latents: &mut [L]) {
+pub fn decode_in_place<'a, L: Latent>(delta_moments: &mut [L], latents: &'a mut [L]) -> &'a [L] {
   super::toggle_center_in_place(latents);
   for moment in delta_moments.iter_mut().rev() {
     first_order_decode_consecutive_in_place(moment, latents);
   }
+  latents
 }
 
 #[cfg(test)]
@@ -86,7 +87,7 @@ mod micro {
   use crate::bench_utils::{uniform_latents, BENCH_N};
   use crate::constants::FULL_BATCH_N;
 
-  #[divan::bench(types = [u8, u16, u32, u64], args = [1, 3])]
+  #[divan::bench(types = [u8, u16, u32, u64], args = [1, 3], name = crate::bench_utils::arch_bench_name!("decode_in_place"))]
   fn decode_in_place<L: Latent>(bencher: Bencher, order: usize) {
     let mut latents = uniform_latents::<L>(L::BITS);
     let mut moments = vec![L::ZERO; order];
