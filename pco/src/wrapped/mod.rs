@@ -8,9 +8,9 @@ pub use page_decompressor::PageDecompressor;
 // parameter for its ChunkDecompressor, so that users don't accidentally mix up
 // PageDecompressorStates with the wrong chunks.
 // Whereas for standalone we want to hide the distinction between chunks and
-// pages, but storing a self-referencial standalone ChunkDecompressor would be
+// pages, but storing a self-referential standalone ChunkDecompressor would be
 // absurdly annoying.
-// The workaround is to interanlly expose the states without references to the
+// The workaround is to internally expose the states without references to the
 // original ChunkDecompressor.
 pub(crate) use page_decompressor::PageDecompressorState;
 
