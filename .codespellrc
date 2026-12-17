@@ -1,6 +1,10 @@
 [codespell]
 # Ref: https://github.com/codespell-project/codespell#using-a-config-file
-skip = .git,.gitignore,.gitattributes,*.pdf,*.svg,*.lock,.codespellrc
+skip = .git,.git-meta,.gitignore,.gitattributes,.*cache,*.pdf,*.svg,*.lock,.codespellrc,target,venv,.venv,__pycache__,_build
 check-hidden = true
-# ignore-regex = 
-# ignore-words-list =
+# ignore-regex =
+ignore-words-list =
+  # Asymmetric Numeral Systems, the entropy coder pco uses (pco/src/ans)
+  ans,
+  # variable for compressed length in pco_cli/src/bench/codecs/sprintz.rs
+  clen
