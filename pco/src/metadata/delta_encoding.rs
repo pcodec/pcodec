@@ -60,6 +60,10 @@ impl DeltaConv1Config {
   pub(crate) fn weights<S: Signed>(&self) -> Vec<S> {
     self.weights.iter().cloned().map(S::from_i64).collect()
   }
+
+  pub(crate) fn raw_weights(&self) -> &[i64] {
+    &self.weights
+  }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
