@@ -1,12 +1,23 @@
 use crate::data_types::Latent;
 
 fn first_order_encode_consecutive_in_place<L: Latent>(latents: &mut [L]) {
-  if latents.is_empty() {
-    return;
+  // Process backward in fixed-size chunks, staging the shifted predecessors in
+  // a stack array so the subtraction loop has no loop-carried dependency and
+  // LLVM can auto-vectorize it with SIMD.
+  const CHUNK: usize = 32;
+  let mut rest = latents;
+  while rest.len() > CHUNK {
+    let split = rest.len() - CHUNK;
+    let mut prev = [L::ZERO; CHUNK];
+    prev.copy_from_slice(&rest[split - 1..rest.len() - 1]);
+    let (head, tail) = rest.split_at_mut(split);
+    for (cur, p) in tail.iter_mut().zip(prev) {
+      *cur = cur.wrapping_sub(p);
+    }
+    rest = head;
   }
-
-  for i in (1..latents.len()).rev() {
-    latents[i] = latents[i].wrapping_sub(latents[i - 1]);
+  for i in (1..rest.len()).rev() {
+    rest[i] = rest[i].wrapping_sub(rest[i - 1]);
   }
 }
 
@@ -76,6 +87,33 @@ mod tests {
 
     decode_in_place(&mut moments, &mut deltas[3..]);
     assert_eq!(&deltas[3..5], &orig_latents[3..5]);
+  }
+
+  fn check_round_trip<L: Latent>() {
+    for order in 1..=3 {
+      for &len in &[0_usize, 1, 2, 3, 31, 32, 33, 63, 64, 65, 100] {
+        let orig: Vec<L> = (0..len)
+          .map(|i| L::from_u64((i as u64).wrapping_mul(2654435761) ^ (i as u64)))
+          .collect();
+        let mut deltas = orig.clone();
+        let mut moments = encode_in_place(order, &mut deltas);
+
+        let keep = len.saturating_sub(order);
+        let mut to_decode = Vec::with_capacity(len);
+        to_decode.extend_from_slice(&deltas[len - keep..]);
+        to_decode.resize(len, L::ZERO);
+        decode_in_place(&mut moments, &mut to_decode);
+        assert_eq!(to_decode, orig, "order={order}, len={len}");
+      }
+    }
+  }
+
+  #[test]
+  fn test_consecutive_encode_decode_chunk_boundaries() {
+    check_round_trip::<u8>();
+    check_round_trip::<u16>();
+    check_round_trip::<u32>();
+    check_round_trip::<u64>();
   }
 }
 
