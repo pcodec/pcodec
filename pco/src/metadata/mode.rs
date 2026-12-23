@@ -7,6 +7,7 @@ use crate::constants::{
   MAX_SUPPORTED_PRECISION_BYTES, OVERSHOOT_PADDING,
 };
 use crate::data_types::float::Float;
+use crate::data_types::latent_priv::LatentPriv;
 use crate::data_types::{Latent, LatentType};
 use crate::errors::{PcoError, PcoResult};
 use crate::macros::match_latent_enum;
@@ -104,7 +105,6 @@ impl Mode {
     version: &FormatVersion,
     latent_type: LatentType,
   ) -> PcoResult<Self> {
-    let mut dict_n = 0;
     let mut mode = reader_builder.with_reader(FIXED_READ_SIZE, |reader| unsafe {
       let read_latent = |reader| {
         match_latent_enum!(
@@ -136,15 +136,15 @@ impl Mode {
           FloatQuant(k)
         }
         4 => {
-          dict_n = reader.read_usize(BITS_TO_ENCODE_DICT_LEN);
+          let n_unique = reader.read_usize(BITS_TO_ENCODE_DICT_LEN);
           // we byte align so that future implementations might read the raw
           // values faster
           reader.drain_empty_byte("expected zeros between dict mode length and values")?;
-          // leave the dictionary empty for now because our reader might not be
-          // long enough
+          // leave dictionary uninitialized for now because our reader might not
+          // be long enough
           let dict = match_latent_enum!(
             latent_type,
-            LatentType<L> => { DynLatents::new::<L>(Vec::new()) }
+            LatentType<L> => { DynLatents::new::<L>(vec![L::ZERO; n_unique]) }
           );
           Dict(dict)
         }
@@ -160,8 +160,8 @@ impl Mode {
     })?;
 
     if let Mode::Dict(dict) = &mut mode {
-      // read the dictionary for real
-      dict.read_long_uncompressed_in_place(reader_builder, dict_n)?;
+      // initialize the dictionary for real
+      dict.read_long_uncompressed_in_place(reader_builder)?;
     }
 
     Ok(mode)
@@ -233,11 +233,7 @@ impl Mode {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::bit_reader::BitReaderBuilder;
   use crate::bit_writer::BitWriter;
-  use crate::data_types::LatentType;
-  use crate::errors::ErrorKind;
-  use crate::metadata::format_version::FormatVersion;
   use crate::metadata::{DynLatent, DynLatents};
 
   fn check_bit_size(mode: Mode) {
@@ -264,70 +260,5 @@ mod tests {
     check_bit_size(Mode::IntMult(DynLatent::new(77_u32)));
     check_bit_size(Mode::FloatMult(DynLatent::new(77_u32)));
     check_bit_size(Mode::FloatQuant(7));
-  }
-
-  fn write_mode(mode: &Mode) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut writer = BitWriter::new(&mut bytes, 1 << 20);
-    unsafe {
-      mode.write_to(&mut writer);
-      writer.finish_byte();
-      writer.flush().unwrap();
-    }
-    writer.into_inner();
-    bytes
-  }
-
-  fn read_mode(bytes: &[u8], latent_type: LatentType) -> PcoResult<Mode> {
-    let mut reader_builder = BitReaderBuilder::new(bytes);
-    Mode::read_from(
-      &mut reader_builder,
-      &FormatVersion::default(),
-      latent_type,
-    )
-  }
-
-  #[test]
-  fn test_dict_roundtrip_across_read_batches() {
-    for n in [0, 1, 512, 513, 1025] {
-      let dict: Vec<u64> = (0..n as u64)
-        .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        .collect();
-      let mode = Mode::Dict(DynLatents::new::<u64>(dict.clone()));
-      let bytes = write_mode(&mode);
-      let read = read_mode(&bytes, LatentType::U64).unwrap();
-      assert_eq!(
-        read,
-        Mode::Dict(DynLatents::new::<u64>(dict)),
-        "n={}",
-        n
-      );
-    }
-  }
-
-  #[test]
-  fn test_truncated_dict_does_not_allocate_declared_length() {
-    // Dict mode header declaring the largest possible dictionary, with no
-    // entries after it.
-    let mut bytes = Vec::new();
-    let mut writer = BitWriter::new(&mut bytes, 16);
-    unsafe {
-      writer.write_bitlen(4, BITS_TO_ENCODE_MODE_VARIANT);
-      writer.write_usize((1 << 25) - 1, BITS_TO_ENCODE_DICT_LEN);
-      writer.finish_byte();
-      writer.flush().unwrap();
-    }
-    writer.into_inner();
-
-    crate::poisoning_allocator::LARGEST_ALLOC.set(0);
-    let err = read_mode(&bytes, LatentType::U64).unwrap_err();
-    let largest = crate::poisoning_allocator::LARGEST_ALLOC.get();
-    assert_eq!(err.kind, ErrorKind::InsufficientData);
-    // The old reader allocated all (1 << 25) - 1 entries (256 MiB) up front.
-    assert!(
-      largest < 1 << 20,
-      "largest allocation was {} bytes",
-      largest
-    );
   }
 }

@@ -1,6 +1,7 @@
 use std::mem::MaybeUninit;
 use std::{array, cmp};
 
+use super::DeltaBuffer;
 use crate::constants::{Bitlen, DeltaLookback};
 use crate::data_types::Latent;
 use crate::errors::{PcoError, PcoResult};
@@ -193,29 +194,24 @@ pub fn encode_in_place<L: Latent>(
   state
 }
 
-/// The lookback window a page of `page_n` numbers needs.
-///
-/// A lookback can only reach back to the start of the page's delta state;
-/// anything further reads the zeros before it. So a window larger than the
-/// page decodes exactly like one capped at the page size, and the decoder
-/// doesn't have to allocate for a window the chunk metadata claims (up to
-/// 2^24) when the page is small.
-fn page_window_n<L>(config: DeltaLookbackConfig, state: &[L], page_n: usize) -> usize {
-  let needed = page_n.max(state.len()).max(FULL_BATCH_N);
-  config.window_n().min(needed)
-}
-
-pub fn new_window_buffer_and_pos<L: Latent>(
+pub fn new_window_buffer<L: Latent>(
   config: DeltaLookbackConfig,
   state: &[L],
   page_n: usize,
-) -> (Vec<L>, usize) {
-  let window_n = page_window_n(config, state, page_n);
-  let buffer_n = cmp::max(window_n, FULL_BATCH_N) * 2;
-  // TODO better default window
-  let mut res = vec![L::ZERO; buffer_n];
-  res[window_n - state.len()..window_n].copy_from_slice(state);
-  (res, window_n)
+) -> DeltaBuffer<L> {
+  // Keep enough history to reach the initial state from the end of the page.
+  let window_n = config
+    .window_n()
+    .min(page_n.saturating_add(config.state_n()));
+  // Leave room for a batch even when the window is smaller than a batch.
+  let write_n = window_n.max(FULL_BATCH_N).min(page_n);
+  let mut latents = vec![L::ZERO; window_n + write_n];
+  latents[window_n - state.len()..window_n].copy_from_slice(state);
+  DeltaBuffer {
+    latents,
+    window_n: window_n as DeltaLookback,
+    pos: window_n as u32,
+  }
 }
 
 // SAFETY: requires dst.len() >= latents.len() + start_pos and lookback >= 4
@@ -270,50 +266,19 @@ unsafe fn decode_general<L: Latent>(
   }
 }
 
-// SAFETY: requires dst.len() >= latents.len() + start_pos, and every lookback
-// is at most the configured window.
-// Used when the page's window is smaller than the configured one. A lookback
-// beyond the page's window reads before the page's state, which is zero.
-#[inline(never)]
-unsafe fn decode_before_page_start<L: Latent>(
-  lookbacks: &[DeltaLookback],
-  latents: &[L],
-  start_pos: usize,
-  dst: &mut [L],
-) {
-  for (i, &lookback) in lookbacks.iter().enumerate() {
-    let latent = latents.get_unchecked(i).toggle_center();
-    let pos = start_pos + i;
-    let lookback = lookback as usize;
-    // Before the buffer is the same as the zeros that sit before the page's
-    // state in a full-size window.
-    let reference = if lookback <= pos {
-      *dst.get_unchecked(pos - lookback)
-    } else {
-      L::ZERO
-    };
-    *dst.get_unchecked_mut(pos) = latent.wrapping_add(reference);
-  }
-}
-
 // Returns the decoded latents, which live in the window buffer.
 // If an error is returned, the window buffer and its position are unchanged.
 pub fn decode<'a, L: Latent>(
   config: DeltaLookbackConfig,
   lookbacks: &[DeltaLookback],
-  window_buffer_pos: &mut usize,
-  window_buffer: &'a mut [L],
+  buffer: &'a mut DeltaBuffer<L>,
   latents: &[L],
 ) -> PcoResult<&'a [L]> {
-  let (config_window_n, state_n) = (config.window_n(), config.state_n());
-  // The buffer holds twice the page's window, or twice a full batch if that
-  // is more. The page's window is only below a full batch when the
-  // configured window is.
-  let window_n = config_window_n.min(window_buffer.len() / 2);
-  // Lookbacks can be shorter than latents in the final batch,
-  // but we always decompress latents.len() numbers
+  let state_n = config.state_n();
+  let window_n = buffer.window_n as usize;
+  let window_buffer = &mut buffer.latents;
   let batch_n = latents.len();
-  let lookbacks = &lookbacks[..cmp::min(batch_n, lookbacks.len())];
+  let deltas = &latents[..lookbacks.len()];
 
   let (min_lookback, max_lookback) = lookbacks.iter().fold(
     (DeltaLookback::MAX, 0),
@@ -324,15 +289,16 @@ pub fn decode<'a, L: Latent>(
       )
     },
   );
-  if max_lookback as usize > config_window_n {
+  if min_lookback == 0 || max_lookback > buffer.window_n {
     return Err(PcoError::corruption(
-      "delta lookback exceeded window n",
+      "delta lookback outside page window",
     ));
   }
 
-  let mut start_pos = *window_buffer_pos;
+  let mut start_pos = buffer.pos as usize;
   if start_pos + batch_n > window_buffer.len() {
     // we need to cycle the buffer
+    assert!(window_n + batch_n <= window_buffer.len());
     window_buffer.copy_within(start_pos - window_n..start_pos, 0);
     start_pos = window_n;
   }
@@ -340,35 +306,20 @@ pub fn decode<'a, L: Latent>(
   // SAFETY: the buffer was cycled so that start_pos + batch_n is in bounds,
   // and start_pos >= window_n >= lookback, so the lookback can't underflow.
   unsafe {
-    if max_lookback as usize > window_n {
-      // Only possible when the page's window is smaller than the configured
-      // one. Such a lookback reaches before the page's state, where the full
-      // window would hold zeros.
-      decode_before_page_start(
-        lookbacks,
-        &latents[..lookbacks.len()],
-        start_pos,
-        window_buffer,
-      );
-    } else if min_lookback == max_lookback && min_lookback >= 4 {
+    if min_lookback == max_lookback && min_lookback >= 4 {
       decode_with_constant_lookback_ge_4(
         min_lookback,
-        &latents[..lookbacks.len()],
+        deltas,
         start_pos,
         window_buffer,
       );
     } else {
-      decode_general(
-        lookbacks,
-        &latents[..lookbacks.len()],
-        start_pos,
-        window_buffer,
-      )
+      decode_general(lookbacks, deltas, start_pos, window_buffer)
     }
   }
 
   let end_pos = start_pos + batch_n;
-  *window_buffer_pos = end_pos;
+  buffer.pos = end_pos as u32;
   Ok(&window_buffer[start_pos - state_n..end_pos - state_n])
 }
 
@@ -400,7 +351,7 @@ mod tests {
 
     let mut cl_deltas = original_latents.clone(); // cl for constant lookback
     let mut deltas = original_latents.clone();
-    let constant_lookbacks = vec![7 as DeltaLookback; deltas.len()];
+    let constant_lookbacks = vec![7 as DeltaLookback; deltas.len() - state_n];
     let lookbacks = choose_lookbacks(config, &original_latents);
     assert_eq!(
       lookbacks.len(),
@@ -429,170 +380,112 @@ mod tests {
       deltas_to_decode.push(1337);
     }
 
-    let (mut cl_window_buffer, mut cl_pos) =
-      new_window_buffer_and_pos(config, &cl_state, usize::MAX);
-    let (mut window_buffer, mut pos) = new_window_buffer_and_pos(config, &state, usize::MAX);
-    assert_eq!(pos, window_n);
+    let page_n = original_latents.len();
+    let mut cl_buffer = new_window_buffer(config, &cl_state, page_n);
+    let mut buffer = new_window_buffer(config, &state, page_n);
+    assert_eq!(buffer.pos as usize, window_n);
     let cl_decoded = decode(
       config,
       &constant_lookbacks,
-      &mut cl_pos,
-      &mut cl_window_buffer,
+      &mut cl_buffer,
       &cl_deltas_to_decode,
     );
     let decoded = decode(
       config,
       &lookbacks,
-      &mut pos,
-      &mut window_buffer,
+      &mut buffer,
       &deltas_to_decode,
     );
     assert_eq!(cl_decoded, Ok(original_latents.as_slice()));
-    assert_eq!(cl_pos, window_n + original_latents.len());
+    assert_eq!(cl_buffer.pos as usize, window_n + page_n);
     assert_eq!(decoded, Ok(original_latents.as_slice()));
-    assert_eq!(pos, window_n + original_latents.len());
+    assert_eq!(buffer.pos as usize, window_n + page_n);
   }
 
   #[test]
-  fn test_corrupt_lookbacks_do_not_panic() {
+  fn test_lookback_page_window() {
     let config = DeltaLookbackConfig {
-      state_n_log: 0,
-      window_n_log: 2,
+      window_n_log: 24,
+      state_n_log: 2,
     };
-    let delta_state = vec![0_u32];
-    let lookbacks = vec![5, 1, 1, 1];
-    let latents = vec![1_u32, 2, 3, 4];
-    let (mut window_buffer, mut pos) = new_window_buffer_and_pos(config, &delta_state, usize::MAX);
-    let decoded = decode(
-      config,
-      &lookbacks,
-      &mut pos,
-      &mut window_buffer,
-      &latents,
-    );
-    assert!(decoded.is_err());
+    let state = [11_u64, 22, 33, 44];
+    let mut buffer = new_window_buffer(config, &state, 5);
+    assert_eq!(buffer.window_n, 9);
+    assert_eq!(buffer.latents.len(), 14);
+
+    // At the inclusive limit the reference is in the zero-filled prefix.
+    let decoded = decode(config, &[9], &mut buffer, &[1 << 63; 5]).unwrap();
+    assert_eq!(decoded, &[11, 22, 33, 44, 0]);
   }
 
   #[test]
-  fn test_page_window_n() {
+  fn test_corrupt_lookbacks_leave_buffer_unchanged() {
+    for (window_n_log, invalid) in [(2, 5), (10, 6), (10, 0)] {
+      let config = DeltaLookbackConfig {
+        state_n_log: 0,
+        window_n_log,
+      };
+      let mut buffer = new_window_buffer(config, &[42_u32], 4);
+      let before = buffer.clone();
+      let err = decode(
+        config,
+        &[1, invalid, 1],
+        &mut buffer,
+        &[1, 2, 3, 4],
+      )
+      .unwrap_err();
+      assert_eq!(
+        err.kind,
+        crate::errors::ErrorKind::Corruption
+      );
+      assert_eq!(buffer.pos, before.pos);
+      assert_eq!(buffer.latents, before.latents);
+    }
+  }
+
+  #[test]
+  fn test_lookback_window_smaller_than_a_batch() {
+    let config = DeltaLookbackConfig {
+      window_n_log: 2,
+      state_n_log: 2,
+    };
+    let state = [1_u32, 2, 3, 4];
+    let mut buffer = new_window_buffer(config, &state, FULL_BATCH_N * 2);
+    let deltas = [1_u32 << 31; FULL_BATCH_N];
+    let expected = state.repeat(FULL_BATCH_N / state.len());
+    for n in [FULL_BATCH_N, FULL_BATCH_N - state.len()] {
+      let lookbacks = [4; FULL_BATCH_N];
+      let decoded = decode(config, &lookbacks[..n], &mut buffer, &deltas).unwrap();
+      assert_eq!(decoded, expected);
+    }
+  }
+
+  #[test]
+  fn test_last_lookback_reaches_initial_state() {
     let config = DeltaLookbackConfig {
       window_n_log: 10,
       state_n_log: 2,
     };
-    assert_eq!(
-      page_window_n(config, &[0_u32; 4], 0),
-      FULL_BATCH_N
-    );
-    assert_eq!(
-      page_window_n(config, &[0_u32; 4], 100),
-      FULL_BATCH_N
-    );
-    assert_eq!(page_window_n(config, &[0_u32; 4], 300), 300);
-    assert_eq!(
-      page_window_n(config, &[0_u32; 4], 1024),
-      1024
-    );
-    assert_eq!(
-      page_window_n(config, &[0_u32; 4], usize::MAX),
-      1024
-    );
-    let small = DeltaLookbackConfig {
-      window_n_log: 4,
-      state_n_log: 0,
-    };
-    assert_eq!(page_window_n(small, &[0_u32], 0), 16);
-    assert_eq!(page_window_n(small, &[0_u32], 1000), 16);
-  }
-
-  /// Decodes a page of `page_n` numbers batch by batch, as
-  /// `PageLatentDecompressor::read_batch` does: each batch has
-  /// `min(remaining, FULL_BATCH_N)` slots, the first batch's slots include the
-  /// delta state, and each returned slice is appended whole.
-  /// `window_page_n` is the page size used to size the window buffer.
-  fn decode_page(
-    config: DeltaLookbackConfig,
-    page_n: usize,
-    window_page_n: usize,
-    state: &[u32],
-    lookbacks: &[DeltaLookback],
-    body: &[u32],
-  ) -> PcoResult<Vec<u32>> {
-    assert_eq!(body.len() + state.len(), page_n);
-    // The delta latents sit at the front of the batch slots, followed by junk.
-    let mut slots = body.to_vec();
-    slots.resize(page_n, 1337);
-    let (mut window_buffer, mut pos) = new_window_buffer_and_pos(config, state, window_page_n);
-    let mut out = Vec::new();
-    let mut lookbacks = lookbacks;
-    let mut start = 0;
-    while start < page_n {
-      let batch_n = (page_n - start).min(FULL_BATCH_N);
-      let batch = &slots[start..start + batch_n];
-      let decoded = decode(
-        config,
-        &lookbacks[..lookbacks.len().min(batch_n)],
-        &mut pos,
-        &mut window_buffer,
-        batch,
-      )?;
-      out.extend_from_slice(decoded);
-      lookbacks = &lookbacks[lookbacks.len().min(batch_n)..];
-      start += batch_n;
-    }
-    Ok(out)
-  }
-
-  /// A small page with a huge configured window gets a window buffer sized
-  /// for the page, not for the window.
-  #[test]
-  fn test_small_page_window_buffer_is_bounded_by_page() {
-    let config = DeltaLookbackConfig {
-      window_n_log: 24,
-      state_n_log: 0,
-    };
-    let (window_buffer, _) = new_window_buffer_and_pos(config, &[0_u64], 100);
-    assert_eq!(window_buffer.len(), 2 * FULL_BATCH_N);
-  }
-
-  /// Decoding with the page-sized window matches decoding with the configured
-  /// window, including lookbacks that reach before the page's state and
-  /// across several batches.
-  #[test]
-  fn test_page_window_decodes_like_configured_window() {
-    let config = DeltaLookbackConfig {
-      window_n_log: 12,
-      state_n_log: 2,
-    };
     let state = [11_u32, 22, 33, 44];
-    for page_n in [4, 5, 17, 300, 700, 3000] {
-      let n_lookbacks = page_n - state.len();
-      for max_lookback in [1, 4, 7, page_n as DeltaLookback, 4096] {
-        let lookbacks: Vec<DeltaLookback> = (0..n_lookbacks)
-          .map(|i| 1 + (i as DeltaLookback * 7919) % max_lookback)
-          .collect();
-        let latents: Vec<u32> = (0..n_lookbacks as u32).map(|i| i * 31 + 5).collect();
-        let page = decode_page(
-          config, page_n, page_n, &state, &lookbacks, &latents,
-        )
-        .unwrap();
-        let full = decode_page(
-          config,
-          page_n,
-          usize::MAX,
-          &state,
-          &lookbacks,
-          &latents,
-        )
-        .unwrap();
-        assert_eq!(page.len(), page_n);
-        assert_eq!(&page[..state.len()], &state);
-        assert_eq!(
-          page, full,
-          "page_n={} max_lookback={}",
-          page_n, max_lookback
-        );
-      }
-    }
+    let page_n = FULL_BATCH_N + state.len() + 1;
+    let mut buffer = new_window_buffer(config, &state, page_n);
+    let deltas = [1_u32 << 31; FULL_BATCH_N];
+    let first = decode(
+      config,
+      &[1; FULL_BATCH_N],
+      &mut buffer,
+      &deltas,
+    )
+    .unwrap();
+    assert_eq!(&first[..4], &state);
+    let last = decode(
+      config,
+      &[(page_n - 1) as DeltaLookback],
+      &mut buffer,
+      &deltas[..5],
+    )
+    .unwrap();
+    assert_eq!(last, &[44, 44, 44, 44, 11]);
   }
 }
 
@@ -630,7 +523,7 @@ mod micro {
       state_n_log: 0,
     };
     let latents = uniform_latents::<L>(L::BITS);
-    let (mut window_buffer, mut pos) = new_window_buffer_and_pos::<L>(config, &[], usize::MAX);
+    let mut buffer = new_window_buffer(config, &[L::ZERO], BENCH_N);
 
     bencher
       .counter(divan::counter::ItemsCount::new(BENCH_N))
@@ -640,8 +533,7 @@ mod micro {
           super::decode(
             config,
             &lookbacks[start..start + batch.len()],
-            &mut pos,
-            &mut window_buffer,
+            &mut buffer,
             batch,
           )
           .unwrap();

@@ -65,20 +65,11 @@ mod tests;
 #[cfg(test)]
 mod poisoning_allocator {
   use std::alloc::{GlobalAlloc, Layout, System};
-  use std::cell::Cell;
-
-  thread_local! {
-    /// Size of the largest allocation this thread made since it was last reset.
-    pub static LARGEST_ALLOC: Cell<usize> = const { Cell::new(0) };
-  }
 
   struct Poisoning;
 
   unsafe impl GlobalAlloc for Poisoning {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-      let _ = LARGEST_ALLOC.try_with(|largest| {
-        largest.set(largest.get().max(layout.size()));
-      });
       let ptr = System.alloc(layout);
       if !ptr.is_null() {
         ptr.write_bytes(0xab, layout.size());

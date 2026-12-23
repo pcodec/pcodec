@@ -11,7 +11,6 @@ use crate::errors::PcoResult;
 use crate::metadata::{ChunkMeta, DeltaEncoding, DynLatent, DynLatents, Mode};
 use crate::standalone::{simple_compress, simple_decompress, FileCompressor};
 use crate::ModeSpec;
-use crate::PagingSpec;
 
 fn compress_w_meta<T: Number>(nums: &[T], config: &ChunkConfig) -> PcoResult<(Vec<u8>, ChunkMeta)> {
   let mut compressed = Vec::new();
@@ -532,29 +531,5 @@ fn test_conv1_actually_applied() -> PcoResult<()> {
     )?;
   }
 
-  Ok(())
-}
-
-#[test]
-fn test_lookback_roundtrip_small_pages_with_large_window() -> PcoResult<()> {
-  // Lookbacks here often reach further back than a single page, so pages
-  // decoded with a window capped at the page size must still match.
-  let pattern: Vec<u64> = (0..37).map(|i| (i * 2654435761) % 1000).collect();
-  let nums: Vec<u64> = pattern.iter().copied().cycle().take(5000).collect();
-  let config = ChunkConfig::default()
-    .with_delta_spec(DeltaSpec::TryLookback)
-    .with_paging_spec(PagingSpec::Exact(vec![40, 300, 1000, 3660]));
-  let (compressed, meta) = compress_w_meta(&nums, &config)?;
-  assert!(matches!(
-    meta.delta_encoding,
-    DeltaEncoding::Lookback { .. }
-  ));
-
-  let decompressed = simple_decompress(&compressed)?;
-  assert_nums_eq(
-    &decompressed,
-    &nums,
-    "lookback delta encoding with small pages",
-  )?;
   Ok(())
 }

@@ -69,19 +69,29 @@ pub fn new_conv1(order: usize, latents: &DynLatents) -> PcoResult<Option<DeltaEn
   Ok(delta_encoding)
 }
 
-/// `page_n` is the number of numbers in the page, which bounds the lookback
-/// window it needs.
-pub fn new_buffer_and_pos<L: Latent>(
+#[derive(Clone, Debug)]
+pub struct DeltaBuffer<L> {
+  latents: Vec<L>,
+  // Only used for lookback. Even twice the maximum window fits in a u32.
+  window_n: DeltaLookback,
+  pos: u32,
+}
+
+pub fn new_buffer<L: Latent>(
   delta_encoding: &LatentVarDeltaEncoding,
   stored_state: Vec<L>,
   page_n: usize,
-) -> (Vec<L>, usize) {
+) -> DeltaBuffer<L> {
   match delta_encoding {
     LatentVarDeltaEncoding::NoOp
     | LatentVarDeltaEncoding::Consecutive(_)
-    | LatentVarDeltaEncoding::Conv1(_) => (stored_state, 0),
+    | LatentVarDeltaEncoding::Conv1(_) => DeltaBuffer {
+      latents: stored_state,
+      window_n: 0,
+      pos: 0,
+    },
     LatentVarDeltaEncoding::Lookback(config) => {
-      lookback::new_window_buffer_and_pos(*config, &stored_state, page_n)
+      lookback::new_window_buffer(*config, &stored_state, page_n)
     }
   }
 }
@@ -131,22 +141,30 @@ pub fn encode_in_place<L: Latent>(
 pub unsafe fn decode<'a, L: Latent>(
   delta_encoding: &LatentVarDeltaEncoding,
   delta_latents: &UniversalScratchArray,
-  state_pos: &mut usize,
-  state: &'a mut [L],
+  pre_delta_len: usize,
+  buffer: &'a mut DeltaBuffer<L>,
   latents: &'a mut [L],
 ) -> PcoResult<&'a [L]> {
   match delta_encoding {
     LatentVarDeltaEncoding::NoOp => Ok(latents),
-    LatentVarDeltaEncoding::Consecutive(_) => Ok(consecutive::decode_in_place(state, latents)),
-    LatentVarDeltaEncoding::Lookback(config) => lookback::decode(
-      *config,
-      unsafe { delta_latents.downcast_init() },
-      state_pos,
-      state,
+    LatentVarDeltaEncoding::Consecutive(_) => Ok(consecutive::decode_in_place(
+      &mut buffer.latents,
       latents,
-    ),
+    )),
+    LatentVarDeltaEncoding::Lookback(config) => {
+      // The last batch can contain padding after the encoded lookbacks.
+      let lookbacks = unsafe { delta_latents.downcast_init() };
+      lookback::decode(
+        *config,
+        &lookbacks[..pre_delta_len],
+        buffer,
+        latents,
+      )
+    }
     LatentVarDeltaEncoding::Conv1(config) => Ok(conv1::decode_in_place(
-      config, state, latents,
+      config,
+      &mut buffer.latents,
+      latents,
     )),
   }
 }
