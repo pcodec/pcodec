@@ -166,69 +166,74 @@ fn predict_into<L: Latent>(
   quantization: Bitlen,
   preds: &mut [L],
 ) {
-  // This should completely fill dst, leaving the results in the 2nd element of
-  // each tuple, and reading from slightly more latents.
-  // I.e. if there are 4 weights, then the 1st element of dst will be produced
-  // by using the first 4 latents.
-
-  // TODO: do passes over latents instead of weights so we can use SIMD?
+  // This fills `preds` up to the number of complete `order`-element windows in
+  // `latents`. Doing the outer loop over weights lets LLVM auto-vectorize the
+  // accumulation across the batch without per-element bounds checks.
   let order = weights.len();
-  for (i, dst) in preds
-    .iter_mut()
-    .take(latents.len().saturating_sub(order) + 1)
-    .enumerate()
-  {
-    *dst = predict_one(
-      &latents[i..i + order],
-      weights,
-      bias,
-      quantization,
-    );
+  let Some(avail) = latents.len().checked_sub(order) else {
+    return;
+  };
+  let count = preds.len().min(avail + 1);
+  assert!(count <= ENCODE_BATCH_SIZE);
+
+  let mut acc = [bias; ENCODE_BATCH_SIZE];
+  let acc = &mut acc[..count];
+  for (lag, &w) in weights.iter().enumerate() {
+    for (a, &l) in acc.iter_mut().zip(&latents[lag..lag + count]) {
+      *a += w * l.to_conv();
+    }
+  }
+  for (dst, &a) in preds[..count].iter_mut().zip(acc.iter()) {
+    *dst = L::from_conv(a.max(L::Conv::ZERO) >> quantization);
   }
 }
 
 #[inline(never)]
 fn decode_in_place_order_6<L: Latent>(
-  weights: &[L::Conv],
+  weights: &[i64; 6],
   bias: L::Conv,
   quantization: Bitlen,
-  state: &mut [L],
+  state: &mut [L; 6],
   latents: &mut [L],
 ) {
-  // Here at each step we add the contribution from the current, just-decoded
-  // latent to the next several partially-decoded predictions. In theory this
-  // should make it easier for the compiler to decouple dependencies or even use
-  // SIMD. In practice this algorithm seems to be similar in speed to the more
-  // obvious one on ARM and only slightly faster on x64. Neither architecture is
-  // very inclined to use SIMD here.
   const ORDER: usize = 6;
-  assert!(weights.len() == ORDER);
-  assert!(state.len() == ORDER);
-
-  let weights_rev = [
-    weights[5], weights[4], weights[3], weights[2], weights[1], weights[0],
-  ];
+  // Transposed-FIR filter: at each step we compute the next decoded latent
+  // from the current partial sum `next_state[0]` and feed it immediately into
+  // the partial sums for the following `ORDER` outputs. Writing decoded values
+  // directly into `latents` and shifting by `ORDER` once at the end avoids
+  // maintaining a second delay-line shift register inside the hot loop (and
+  // avoids per-element store-to-load forwarding stalls on `state`).
+  let init_state = *state;
+  let weights_rev: [L::Conv; ORDER] =
+    std::array::from_fn(|k| L::Conv::from_i64(weights[ORDER - 1 - k]));
   let mut next_state = [bias; ORDER];
-
   for i in 0..ORDER {
+    let s_conv = init_state[i].to_conv();
     for j in ORDER - 1 - i..ORDER {
-      next_state[i + j + 1 - ORDER] += weights_rev[j] * state[i].to_conv();
+      next_state[i + j + 1 - ORDER] += weights_rev[j] * s_conv;
     }
   }
 
   for l in latents.iter_mut() {
     let y = L::from_conv(next_state[0].max(L::Conv::ZERO) >> quantization).wrapping_add(*l);
-    *l = state[0];
-    for k in 0..ORDER - 1 {
-      state[k] = state[k + 1];
-    }
-    state[ORDER - 1] = y;
+    *l = y;
 
     let y_conv = y.to_conv();
     for k in 0..ORDER - 1 {
       next_state[k] = next_state[k + 1] + weights_rev[k] * y_conv;
     }
     next_state[ORDER - 1] = bias + weights_rev[ORDER - 1] * y_conv;
+  }
+
+  let n = latents.len();
+  if n >= ORDER {
+    state.copy_from_slice(&latents[n - ORDER..]);
+    latents.copy_within(..n - ORDER, ORDER);
+    latents[..ORDER].copy_from_slice(&init_state);
+  } else {
+    state.copy_within(n.., 0);
+    state[ORDER - n..].copy_from_slice(latents);
+    latents.copy_from_slice(&init_state[..n]);
   }
 }
 
@@ -255,8 +260,9 @@ fn decode_residuals<L: Latent>(
 #[inline(never)]
 fn build_initial_autocov_dots(v: &[Real], order: usize) -> Vec<Real> {
   // Some annoying tricks to improve performance here:
-  // * manually unroll the inner loop by 4 to get SIMD benefit in the tight loop
-  //   and keep things in registers
+  // * slice each batch up front and zip 4-element chunks so bounds checks are
+  //   hoisted out of the inner loop and LLVM auto-vectorizes the 4-way
+  //   accumulation
   // * advance the outer loop in batches to get cache benefit across all dot
   //   products
   assert!(order <= 32);
@@ -264,18 +270,20 @@ fn build_initial_autocov_dots(v: &[Real], order: usize) -> Vec<Real> {
   let mut dots = vec![0.0; order + 1];
   let almost_n = (n - order) / ENCODE_BATCH_SIZE * ENCODE_BATCH_SIZE;
   for start in (0..almost_n).step_by(ENCODE_BATCH_SIZE) {
-    for sep in 0..order + 1 {
+    let va = &v[start..start + ENCODE_BATCH_SIZE];
+    for (sep, dot_slot) in dots.iter_mut().enumerate() {
+      let vb = &v[start + sep..start + sep + ENCODE_BATCH_SIZE];
       let mut dot0 = 0.0;
       let mut dot1 = 0.0;
       let mut dot2 = 0.0;
       let mut dot3 = 0.0;
-      for i in (start..start + ENCODE_BATCH_SIZE).step_by(4) {
-        dot0 += v[i] * v[i + sep];
-        dot1 += v[i + 1] * v[i + sep + 1];
-        dot2 += v[i + 2] * v[i + sep + 2];
-        dot3 += v[i + 3] * v[i + sep + 3];
+      for (ca, cb) in va.chunks_exact(4).zip(vb.chunks_exact(4)) {
+        dot0 += ca[0] * cb[0];
+        dot1 += ca[1] * cb[1];
+        dot2 += ca[2] * cb[2];
+        dot3 += ca[3] * cb[3];
       }
-      dots[sep] += (dot0 + dot1) + (dot2 + dot3);
+      *dot_slot += (dot0 + dot1) + (dot2 + dot3);
     }
   }
   for i in almost_n..n - order {
@@ -466,21 +474,30 @@ pub fn decode_in_place<'a, L: Latent>(
   state: &mut [L],
   latents: &'a mut [L],
 ) -> &'a [L] {
-  let weights = &config.weights::<L::Conv>();
+  let raw_weights = config.raw_weights();
   let quantization = config.quantization;
   let bias = config.bias::<L::Conv>();
-  let order = weights.len();
+  let order = raw_weights.len();
   assert_eq!(order, state.len());
 
   delta::toggle_center_in_place(latents);
+  // Only order 6 gets a specialized kernel: specializing every order for
+  // every latent type would induce a lot of machine code.
   if order == 6 {
-    decode_in_place_order_6(weights, bias, quantization, state, latents);
+    decode_in_place_order_6::<L>(
+      raw_weights.try_into().unwrap(),
+      bias,
+      quantization,
+      state.try_into().unwrap(),
+      latents,
+    );
   } else {
+    let weights = config.weights::<L::Conv>();
     let mut residuals = vec![L::ZERO; latents.len() + order];
     residuals[..order].copy_from_slice(&state[..order]);
     residuals[order..order + latents.len()].copy_from_slice(latents);
 
-    decode_residuals(weights, bias, quantization, &mut residuals);
+    decode_residuals(&weights, bias, quantization, &mut residuals);
     latents.copy_from_slice(&residuals[..latents.len()]);
     state.copy_from_slice(&residuals[latents.len()..]);
   }
@@ -587,6 +604,49 @@ mod tests {
       assert!((x.data[i] - expected[i]).abs() < 1E-6);
     }
   }
+
+  #[test]
+  fn encode_decode_orders_and_tail_batches() {
+    for order in 1..=10 {
+      let total = 1_i64 << 6;
+      let mut weights = vec![total / order as i64; order];
+      weights[0] += total - weights.iter().sum::<i64>();
+      let config = DeltaConv1Config::new(6, 0, weights);
+
+      // Include lengths where `len % ENCODE_BATCH_SIZE` is in `1..order`.
+      for &n in &[order, order + 1, 17, ENCODE_BATCH_SIZE + 3] {
+        let orig: Vec<u32> = (0..n)
+          .map(|i| ((i as u32).wrapping_mul(2654435761)) >> 10)
+          .collect();
+        let mut encoded = orig.clone();
+        let initial_state = encode_in_place(&config, &mut encoded);
+
+        let mut to_decode = Vec::with_capacity(n);
+        to_decode.extend_from_slice(&encoded[order..]);
+        to_decode.resize(n, 0);
+
+        let mut state = initial_state;
+        let mut decoded = to_decode;
+        let mut offset = 0;
+        for &chunk_len in &[0, 1, 2, 3, 5, 6, 7, 13, 64, 256] {
+          if offset >= n {
+            break;
+          }
+          let end = (offset + chunk_len).min(n);
+          decode_in_place(
+            &config,
+            &mut state,
+            &mut decoded[offset..end],
+          );
+          offset = end;
+        }
+        if offset < n {
+          decode_in_place(&config, &mut state, &mut decoded[offset..]);
+        }
+        assert_eq!(decoded, orig, "order={order}, n={n}");
+      }
+    }
+  }
 }
 
 #[cfg(feature = "bench")]
@@ -607,8 +667,8 @@ mod micro {
     DeltaConv1Config::new(QUANTIZATION, 0, weights)
   }
 
-  // Order 6 has a specialized unrolled implementation; other orders go through
-  // the generic decode_residuals.
+  // Only order 6 uses the specialized transposed-FIR path; other orders go
+  // through the generic decode_residuals.
   #[divan::bench(types = [u8, u16, u32], args = [3, 6], name = crate::bench_utils::arch_bench_name!("decode_in_place"))]
   fn decode_in_place<L: Latent>(bencher: Bencher, order: usize) {
     let config = config(order);
