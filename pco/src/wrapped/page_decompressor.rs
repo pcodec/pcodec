@@ -140,21 +140,24 @@ fn read_primary_or_secondary<'a, R: BetterBufRead>(
   dyn_pld: &'a mut DynPageLatentDecompressor,
   scratch: &'a mut LatentDecompressorScratch,
 ) -> PcoResult<DynLatentSlice<'a>> {
-  reader_builder.with_reader(MAX_BATCH_LATENT_VAR_SIZE, |reader| unsafe {
-    match_latent_enum!(
-      dyn_pld,
-      DynPageLatentDecompressor<L>(pld) => {
-        let cld = dyn_cld.downcast_ref::<L>().unwrap();
-        pld.read_batch(
-          reader,
-          &delta_scratch.latents,
-          n_remaining,
-          cld,
-          scratch,
-        )
-      }
-    )
-  })
+  reader_builder.with_reader(
+    MAX_BATCH_LATENT_VAR_SIZE,
+    move |reader| unsafe {
+      match_latent_enum!(
+        dyn_pld,
+        DynPageLatentDecompressor<L>(pld) => {
+          let cld = dyn_cld.downcast_ref::<L>().unwrap();
+          pld.read_batch(
+            reader,
+            &delta_scratch.latents,
+            n_remaining,
+            cld,
+            scratch,
+          )
+        }
+      )
+    },
+  )
 }
 
 impl<R: BetterBufRead> PageDecompressorState<R> {
