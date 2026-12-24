@@ -2,7 +2,7 @@ use std::mem::MaybeUninit;
 use std::{array, cmp};
 
 use super::DeltaBuffer;
-use crate::constants::{Bitlen, DeltaLookback, MAX_ENTRIES};
+use crate::constants::{Bitlen, DeltaLookback};
 use crate::data_types::Latent;
 use crate::errors::{PcoError, PcoResult};
 use crate::metadata::DeltaLookbackConfig;
@@ -199,8 +199,6 @@ pub fn new_window_buffer<L: Latent>(
   state: &[L],
   page_n: usize,
 ) -> DeltaBuffer<L> {
-  // The wrapped caller supplies the page length, so bound it before adding.
-  let page_n = page_n.min(MAX_ENTRIES);
   let window_n = config.window_n().min(page_n + config.state_n());
   // Leave room for a batch even when the window is smaller than a batch.
   let write_n = window_n.max(FULL_BATCH_N).min(page_n);
@@ -208,8 +206,8 @@ pub fn new_window_buffer<L: Latent>(
   latents[window_n - state.len()..window_n].copy_from_slice(state);
   DeltaBuffer {
     latents,
-    window_n: window_n as DeltaLookback,
-    pos: window_n as u32,
+    window_n,
+    pos: window_n,
   }
 }
 
@@ -273,7 +271,7 @@ pub fn decode<'a, L: Latent>(
   latents: &[L],
 ) -> PcoResult<&'a [L]> {
   let state_n = config.state_n();
-  let window_n = buffer.window_n as usize;
+  let window_n = buffer.window_n;
   let window_buffer = &mut buffer.latents;
   let batch_n = latents.len();
   let deltas = &latents[..lookbacks.len()];
@@ -287,13 +285,13 @@ pub fn decode<'a, L: Latent>(
       )
     },
   );
-  if min_lookback == 0 || max_lookback > buffer.window_n {
+  if min_lookback == 0 || max_lookback as usize > window_n {
     return Err(PcoError::corruption(
       "delta lookback outside page window",
     ));
   }
 
-  let mut start_pos = buffer.pos as usize;
+  let mut start_pos = buffer.pos;
   if start_pos + batch_n > window_buffer.len() {
     // we need to cycle the buffer
     assert!(window_n + batch_n <= window_buffer.len());
@@ -317,7 +315,7 @@ pub fn decode<'a, L: Latent>(
   }
 
   let end_pos = start_pos + batch_n;
-  buffer.pos = end_pos as u32;
+  buffer.pos = end_pos;
   Ok(&window_buffer[start_pos - state_n..end_pos - state_n])
 }
 
@@ -381,7 +379,7 @@ mod tests {
     let page_n = original_latents.len();
     let mut cl_buffer = new_window_buffer(config, &cl_state, page_n);
     let mut buffer = new_window_buffer(config, &state, page_n);
-    assert_eq!(buffer.pos as usize, window_n);
+    assert_eq!(buffer.pos, window_n);
     let cl_decoded = decode(
       config,
       &constant_lookbacks,
@@ -395,9 +393,9 @@ mod tests {
       &deltas_to_decode,
     );
     assert_eq!(cl_decoded, Ok(original_latents.as_slice()));
-    assert_eq!(cl_buffer.pos as usize, window_n + page_n);
+    assert_eq!(cl_buffer.pos, window_n + page_n);
     assert_eq!(decoded, Ok(original_latents.as_slice()));
-    assert_eq!(buffer.pos as usize, window_n + page_n);
+    assert_eq!(buffer.pos, window_n + page_n);
   }
 
   #[test]
@@ -417,8 +415,8 @@ mod tests {
   }
 
   #[test]
-  fn test_invalid_lookbacks_return_corruption() {
-    for (window_n_log, invalid) in [(2, 5), (10, 6), (10, 0)] {
+  fn test_corrupt_lookbacks_do_not_panic() {
+    for (window_n_log, lookbacks) in [(2, [5, 1, 1]), (10, [1, 6, 1]), (10, [1, 0, 1])] {
       let config = DeltaLookbackConfig {
         state_n_log: 0,
         window_n_log,
@@ -426,7 +424,7 @@ mod tests {
       let mut buffer = new_window_buffer(config, &[42_u32], 4);
       let err = decode(
         config,
-        &[1, invalid, 1],
+        &lookbacks,
         &mut buffer,
         &[1, 2, 3, 4],
       )
@@ -473,14 +471,18 @@ mod tests {
     )
     .unwrap();
     assert_eq!(&first[..4], &state);
+
+    // From the final position, a distance of page_n - 1 reaches state[0].
+    let mut last_batch = [0; 5];
+    last_batch[0] = (1_u32 << 31) + 7;
     let last = decode(
       config,
       &[(page_n - 1) as DeltaLookback],
       &mut buffer,
-      &deltas[..5],
+      &last_batch,
     )
     .unwrap();
-    assert_eq!(last, &[44, 44, 44, 44, 11]);
+    assert_eq!(last, &[44, 44, 44, 44, state[0] + 7]);
   }
 }
 

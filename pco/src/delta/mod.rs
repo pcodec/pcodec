@@ -72,9 +72,8 @@ pub fn new_conv1(order: usize, latents: &DynLatents) -> PcoResult<Option<DeltaEn
 #[derive(Clone, Debug)]
 pub struct DeltaBuffer<L> {
   latents: Vec<L>,
-  // Only used for lookback. Even twice the maximum window fits in a u32.
-  window_n: DeltaLookback,
-  pos: u32,
+  window_n: usize,
+  pos: usize,
 }
 
 pub fn new_buffer<L: Latent>(
