@@ -189,13 +189,14 @@ fn predict_into<L: Latent>(
 }
 
 #[inline(never)]
-fn decode_in_place_fixed<L: Latent, const ORDER: usize>(
-  weights: &[i64; ORDER],
+fn decode_in_place_order_6<L: Latent>(
+  weights: &[i64; 6],
   bias: L::Conv,
   quantization: Bitlen,
-  state: &mut [L; ORDER],
+  state: &mut [L; 6],
   latents: &mut [L],
 ) {
+  const ORDER: usize = 6;
   // Transposed-FIR filter: at each step we compute the next decoded latent
   // from the current partial sum `next_state[0]` and feed it immediately into
   // the partial sums for the following `ORDER` outputs. Writing decoded values
@@ -480,36 +481,25 @@ pub fn decode_in_place<'a, L: Latent>(
   assert_eq!(order, state.len());
 
   delta::toggle_center_in_place(latents);
-  macro_rules! dispatch_fixed {
-    ($order:expr) => {
-      decode_in_place_fixed::<L, $order>(
-        raw_weights.try_into().unwrap(),
-        bias,
-        quantization,
-        state.try_into().unwrap(),
-        latents,
-      )
-    };
-  }
-  match order {
-    1 => dispatch_fixed!(1),
-    2 => dispatch_fixed!(2),
-    3 => dispatch_fixed!(3),
-    4 => dispatch_fixed!(4),
-    5 => dispatch_fixed!(5),
-    6 => dispatch_fixed!(6),
-    7 => dispatch_fixed!(7),
-    8 => dispatch_fixed!(8),
-    _ => {
-      let weights = config.weights::<L::Conv>();
-      let mut residuals = vec![L::ZERO; latents.len() + order];
-      residuals[..order].copy_from_slice(&state[..order]);
-      residuals[order..order + latents.len()].copy_from_slice(latents);
+  // Only order 6 gets a specialized kernel: specializing every order for
+  // every latent type would induce a lot of machine code.
+  if order == 6 {
+    decode_in_place_order_6::<L>(
+      raw_weights.try_into().unwrap(),
+      bias,
+      quantization,
+      state.try_into().unwrap(),
+      latents,
+    );
+  } else {
+    let weights = config.weights::<L::Conv>();
+    let mut residuals = vec![L::ZERO; latents.len() + order];
+    residuals[..order].copy_from_slice(&state[..order]);
+    residuals[order..order + latents.len()].copy_from_slice(latents);
 
-      decode_residuals(&weights, bias, quantization, &mut residuals);
-      latents.copy_from_slice(&residuals[..latents.len()]);
-      state.copy_from_slice(&residuals[latents.len()..]);
-    }
+    decode_residuals(&weights, bias, quantization, &mut residuals);
+    latents.copy_from_slice(&residuals[..latents.len()]);
+    state.copy_from_slice(&residuals[latents.len()..]);
   }
   latents
 }
@@ -616,7 +606,7 @@ mod tests {
   }
 
   #[test]
-  fn encode_decode_fixed_orders_and_tail_batches() {
+  fn encode_decode_orders_and_tail_batches() {
     for order in 1..=10 {
       let total = 1_i64 << 6;
       let mut weights = vec![total / order as i64; order];
@@ -677,8 +667,8 @@ mod micro {
     DeltaConv1Config::new(QUANTIZATION, 0, weights)
   }
 
-  // Orders 1..=8 use the specialized fixed-order transposed-FIR path; larger
-  // orders go through the generic decode_residuals.
+  // Only order 6 uses the specialized transposed-FIR path; other orders go
+  // through the generic decode_residuals.
   #[divan::bench(types = [u8, u16, u32], args = [3, 6], name = crate::bench_utils::arch_bench_name!("decode_in_place"))]
   fn decode_in_place<L: Latent>(bencher: Bencher, order: usize) {
     let config = config(order);
