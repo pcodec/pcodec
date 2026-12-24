@@ -2,7 +2,7 @@ use std::mem::MaybeUninit;
 use std::{array, cmp};
 
 use super::DeltaBuffer;
-use crate::constants::{Bitlen, DeltaLookback};
+use crate::constants::{Bitlen, DeltaLookback, MAX_ENTRIES};
 use crate::data_types::Latent;
 use crate::errors::{PcoError, PcoResult};
 use crate::metadata::DeltaLookbackConfig;
@@ -199,10 +199,9 @@ pub fn new_window_buffer<L: Latent>(
   state: &[L],
   page_n: usize,
 ) -> DeltaBuffer<L> {
-  // Keep enough history to reach the initial state from the end of the page.
-  let window_n = config
-    .window_n()
-    .min(page_n.saturating_add(config.state_n()));
+  // The wrapped caller supplies the page length, so bound it before adding.
+  let page_n = page_n.min(MAX_ENTRIES);
+  let window_n = config.window_n().min(page_n + config.state_n());
   // Leave room for a batch even when the window is smaller than a batch.
   let write_n = window_n.max(FULL_BATCH_N).min(page_n);
   let mut latents = vec![L::ZERO; window_n + write_n];
