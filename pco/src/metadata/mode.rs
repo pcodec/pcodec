@@ -7,7 +7,6 @@ use crate::constants::{
   MAX_SUPPORTED_PRECISION_BYTES, OVERSHOOT_PADDING,
 };
 use crate::data_types::float::Float;
-use crate::data_types::latent_priv::LatentPriv;
 use crate::data_types::{Latent, LatentType};
 use crate::errors::{PcoError, PcoResult};
 use crate::macros::match_latent_enum;
@@ -105,6 +104,7 @@ impl Mode {
     version: &FormatVersion,
     latent_type: LatentType,
   ) -> PcoResult<Self> {
+    let mut dict_n = 0;
     let mut mode = reader_builder.with_reader(FIXED_READ_SIZE, |reader| unsafe {
       let read_latent = |reader| {
         match_latent_enum!(
@@ -136,15 +136,13 @@ impl Mode {
           FloatQuant(k)
         }
         4 => {
-          let n_unique = reader.read_usize(BITS_TO_ENCODE_DICT_LEN);
+          dict_n = reader.read_usize(BITS_TO_ENCODE_DICT_LEN);
           // we byte align so that future implementations might read the raw
           // values faster
           reader.drain_empty_byte("expected zeros between dict mode length and values")?;
-          // leave dictionary uninitialized for now because our reader might not
-          // be long enough
           let dict = match_latent_enum!(
             latent_type,
-            LatentType<L> => { DynLatents::new::<L>(vec![L::ZERO; n_unique]) }
+            LatentType<L> => { DynLatents::new::<L>(Vec::new()) }
           );
           Dict(dict)
         }
@@ -160,8 +158,7 @@ impl Mode {
     })?;
 
     if let Mode::Dict(dict) = &mut mode {
-      // initialize the dictionary for real
-      dict.read_long_uncompressed_in_place(reader_builder)?;
+      dict.read_long_uncompressed_in_place(reader_builder, dict_n)?;
     }
 
     Ok(mode)
@@ -233,7 +230,11 @@ impl Mode {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::bit_reader::BitReaderBuilder;
   use crate::bit_writer::BitWriter;
+  use crate::data_types::LatentType;
+  use crate::errors::ErrorKind;
+  use crate::metadata::format_version::FormatVersion;
   use crate::metadata::{DynLatent, DynLatents};
 
   fn check_bit_size(mode: Mode) {
@@ -260,5 +261,65 @@ mod tests {
     check_bit_size(Mode::IntMult(DynLatent::new(77_u32)));
     check_bit_size(Mode::FloatMult(DynLatent::new(77_u32)));
     check_bit_size(Mode::FloatQuant(7));
+  }
+
+  fn write_mode(mode: &Mode) -> Vec<u8> {
+    let mut writer = BitWriter::new(
+      Vec::new(),
+      mode.max_bit_size().div_ceil(8) + MAX_SUPPORTED_PRECISION_BYTES,
+    );
+    unsafe {
+      mode.write_to(&mut writer);
+      writer.finish_byte();
+      writer.flush().unwrap();
+    }
+    writer.into_inner()
+  }
+
+  fn read_mode(bytes: &[u8], latent_type: LatentType) -> PcoResult<Mode> {
+    let mut reader_builder = BitReaderBuilder::new(bytes);
+    Mode::read_from(
+      &mut reader_builder,
+      &FormatVersion::default(),
+      latent_type,
+    )
+  }
+
+  #[test]
+  fn test_dict_roundtrip_across_read_batches() {
+    for n in [0, 1, 511, 512, 513, 1025] {
+      let dict: Vec<u64> = (0..n as u64)
+        .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .collect();
+      let mode = Mode::Dict(DynLatents::new::<u64>(dict));
+      let bytes = write_mode(&mode);
+      let read = read_mode(&bytes, LatentType::U64).unwrap();
+      assert_eq!(read, mode, "n={n}");
+    }
+  }
+
+  #[test]
+  fn test_truncated_dict() {
+    // Dict mode header declaring the largest possible dictionary, with no
+    // entries after it.
+    let mut writer = BitWriter::new(Vec::new(), 16);
+    unsafe {
+      writer.write_bitlen(4, BITS_TO_ENCODE_MODE_VARIANT);
+      writer.write_usize(
+        (1 << BITS_TO_ENCODE_DICT_LEN) - 1,
+        BITS_TO_ENCODE_DICT_LEN,
+      );
+      writer.finish_byte();
+      writer.flush().unwrap();
+    }
+    let err = read_mode(&writer.into_inner(), LatentType::U64).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InsufficientData);
+
+    // One complete batch followed by a partial entry.
+    let mode = Mode::Dict(DynLatents::new::<u64>((0..513).collect()));
+    let mut bytes = write_mode(&mode);
+    bytes.pop();
+    let err = read_mode(&bytes, LatentType::U64).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InsufficientData);
   }
 }
