@@ -272,7 +272,7 @@ impl FileDecompressor {
   /// This function exists (in addition to the [standalone
   /// functions][crate::standalone]) because the user may want to peek at the
   /// dtype, allowing them to know which type `<T>` to use here. There is no
-  /// analagous file compressor method because the user always knows the dtype
+  /// analogous file compressor method because the user always knows the dtype
   /// during compression.
   pub fn simple_decompress<T: Number>(&self, mut src: &[u8]) -> PcoResult<Vec<T>> {
     // `n_hint` is untrusted and unrelated to how much data is actually
