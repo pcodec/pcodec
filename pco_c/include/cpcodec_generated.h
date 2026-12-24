@@ -53,6 +53,10 @@ enum PcoError pco_standalone_simple_compress_into(const void *nums,
  * buffer `dst` (capacity `dst_cap` *elements* of `dtype`).  On success
  * `*n_written` is the number of elements written.
  *
+ * Decompresses directly into `dst`, without allocating a separate output
+ * buffer.  Returns `PcoDecompressionError` if the input is corrupt or has more
+ * than `dst_cap` numbers; `dst` may then be partly overwritten.
+ *
  * Thread-safe: the function is stateless and operates entirely on the
  * caller-supplied buffers.
  */

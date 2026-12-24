@@ -7,3 +7,5 @@ If you would like to see them improved, [contributions](../docs/CONTRIBUTING.md)
 If any behavior seems weird, try replicating it with Rust/Python/CLI to see if
 it's just an issue with the C bindings.
 ⚠️**
+
+Building requires Rust 1.87 or later.

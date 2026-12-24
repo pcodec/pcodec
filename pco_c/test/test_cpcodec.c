@@ -70,6 +70,16 @@ static int test_caller_alloc_api(void) {
   }
   printf("Values match\n");
 
+  /* --- Destination too small ------------------------------------------- */
+  res = pco_standalone_simple_decompress_into(cbuf, compressed_len, PCO_TYPE_F64,
+                                              dbuf, num_elems - 1, &decompressed_n);
+  if (res != PcoDecompressionError) {
+    printf("FAIL: expected PcoDecompressionError for a small dst, got %d\n", res);
+    retcode = 1;
+    goto cleanup;
+  }
+  printf("Small destination rejected\n");
+
 cleanup:
   free(dbuf);
   free(cbuf);

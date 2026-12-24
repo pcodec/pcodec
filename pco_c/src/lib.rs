@@ -1,6 +1,7 @@
 #![allow(clippy::missing_safety_doc)]
 
-use std::ptr;
+use std::mem::MaybeUninit;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use libc::{c_uchar, c_uint, c_void, size_t};
 
@@ -69,6 +70,12 @@ impl PcoChunkConfig {
 // any locking because they hold no shared mutable state.
 // ---------------------------------------------------------------------------
 
+/// Runs `f`, returning `on_panic` if it panics. A panic that reached the C
+/// caller would abort the whole process.
+fn catch_panic<R>(on_panic: R, f: impl FnOnce() -> R) -> R {
+  catch_unwind(AssertUnwindSafe(f)).unwrap_or(on_panic)
+}
+
 fn _guarantee_file_size<T: Number>(n: size_t, paging_spec: &PagingSpec) -> size_t {
   guarantee::file_size::<T::L>(n, paging_spec).unwrap_or(0)
 }
@@ -103,19 +110,19 @@ fn _decompress_into<T: Number>(
   n_written: *mut size_t,
 ) -> PcoError {
   let src = unsafe { std::slice::from_raw_parts(compressed as *const u8, compressed_len) };
-  match pco::standalone::simple_decompress::<T>(src) {
-    Err(_) => PcoError::PcoDecompressionError,
-    Ok(v) => {
-      let n = v.len();
-      if n > dst_cap {
-        return PcoError::PcoDecompressionError;
-      }
-      unsafe {
-        ptr::copy_nonoverlapping(v.as_ptr(), dst as *mut T, n);
-        *n_written = n;
-      }
+  let dst: &mut [MaybeUninit<T>] = if dst_cap == 0 {
+    // dst may be null in this case, which is not valid for a slice
+    &mut []
+  } else {
+    unsafe { std::slice::from_raw_parts_mut(dst as *mut MaybeUninit<T>, dst_cap) }
+  };
+  match pco::standalone::simple_decompress_into_uninit::<T>(src, dst) {
+    Ok(progress) if progress.finished => {
+      unsafe { *n_written = progress.n_processed };
       PcoError::PcoSuccess
     }
+    // either the data is corrupt or it has more than dst_cap numbers
+    _ => PcoError::PcoDecompressionError,
   }
 }
 
@@ -130,10 +137,12 @@ pub extern "C" fn pco_standalone_guarantee_file_size(n: size_t, dtype: c_uchar) 
     return 0;
   };
   let paging_spec = PagingSpec::default();
-  match_number_enum!(
-    dtype_enum,
-    NumberType<T> => { _guarantee_file_size::<T>(n, &paging_spec) }
-  )
+  catch_panic(0, || {
+    match_number_enum!(
+      dtype_enum,
+      NumberType<T> => { _guarantee_file_size::<T>(n, &paging_spec) }
+    )
+  })
 }
 
 /// Compress `n` numbers of `dtype` from `nums` into the caller-owned buffer
@@ -160,17 +169,23 @@ pub unsafe extern "C" fn pco_standalone_simple_compress_into(
   } else {
     unsafe { &*config }.to_chunk_config()
   };
-  match_number_enum!(
-    dtype_enum,
-    NumberType<T> => {
-      _compress_into::<T>(nums, n, &chunk_config, dst, dst_cap, n_written)
-    }
-  )
+  catch_panic(PcoError::PcoCompressionError, || {
+    match_number_enum!(
+      dtype_enum,
+      NumberType<T> => {
+        _compress_into::<T>(nums, n, &chunk_config, dst, dst_cap, n_written)
+      }
+    )
+  })
 }
 
 /// Decompress `compressed_len` bytes from `compressed` into the caller-owned
 /// buffer `dst` (capacity `dst_cap` *elements* of `dtype`).  On success
 /// `*n_written` is the number of elements written.
+///
+/// Decompresses directly into `dst`, without allocating a separate output
+/// buffer.  Returns `PcoDecompressionError` if the input is corrupt or has more
+/// than `dst_cap` numbers; `dst` may then be partly overwritten.
 ///
 /// Thread-safe: the function is stateless and operates entirely on the
 /// caller-supplied buffers.
@@ -186,10 +201,102 @@ pub extern "C" fn pco_standalone_simple_decompress_into(
   let Some(dtype_enum) = NumberType::from_discriminant(dtype) else {
     return PcoInvalidType;
   };
-  match_number_enum!(
-    dtype_enum,
-    NumberType<T> => {
-      _decompress_into::<T>(compressed, compressed_len, dst, dst_cap, n_written)
+  catch_panic(PcoError::PcoDecompressionError, || {
+    match_number_enum!(
+      dtype_enum,
+      NumberType<T> => {
+        _decompress_into::<T>(compressed, compressed_len, dst, dst_cap, n_written)
+      }
+    )
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::ptr;
+
+  const I32: c_uchar = 3;
+
+  fn compress(nums: &[i32], max_page_n: usize) -> Vec<u8> {
+    let config = PcoChunkConfig {
+      compression_level: 8,
+      max_page_n,
+    };
+    pco::standalone::simple_compress(nums, &config.to_chunk_config()).unwrap()
+  }
+
+  // Returns the error code, n_written, and a buffer with one sentinel value
+  // beyond the capacity.
+  fn decompress(src: &[u8], dst_cap: usize) -> (PcoError, usize, Vec<i32>) {
+    let mut dst = vec![-1_i32; dst_cap + 1];
+    let mut n_written = 0;
+    let res = pco_standalone_simple_decompress_into(
+      src.as_ptr() as *const c_void,
+      src.len(),
+      I32,
+      dst.as_mut_ptr() as *mut c_void,
+      dst_cap,
+      &mut n_written,
+    );
+    (res, n_written, dst)
+  }
+
+  #[test]
+  fn test_decompress_into_capacities() {
+    let nums = (0..600).collect::<Vec<i32>>();
+    for max_page_n in [0, 300] {
+      let src = compress(&nums, max_page_n);
+      for dst_cap in [600, 601, 1000] {
+        let (res, n_written, dst) = decompress(&src, dst_cap);
+        assert!(matches!(res, PcoError::PcoSuccess));
+        assert_eq!(n_written, 600);
+        assert_eq!(&dst[..600], &nums);
+        assert!(dst[600..].iter().all(|&x| x == -1));
+      }
+      for dst_cap in [0, 1, 256, 299, 300, 301, 599] {
+        let (res, n_written, dst) = decompress(&src, dst_cap);
+        assert!(matches!(
+          res,
+          PcoError::PcoDecompressionError
+        ));
+        assert_eq!(n_written, 0);
+        assert_eq!(dst[dst_cap], -1);
+      }
     }
-  )
+  }
+
+  #[test]
+  fn test_decompress_into_empty() {
+    let src = compress(&[], 0);
+    let mut n_written = 77;
+    let res = pco_standalone_simple_decompress_into(
+      src.as_ptr() as *const c_void,
+      src.len(),
+      I32,
+      ptr::null_mut(),
+      0,
+      &mut n_written,
+    );
+    assert!(matches!(res, PcoError::PcoSuccess));
+    assert_eq!(n_written, 0);
+  }
+
+  #[test]
+  fn test_decompress_into_truncated() {
+    let src = compress(&(0..600).collect::<Vec<i32>>(), 0);
+    for len in 0..src.len() {
+      let (res, _, _) = decompress(&src[..len], 600);
+      assert!(matches!(
+        res,
+        PcoError::PcoDecompressionError
+      ));
+    }
+  }
+
+  #[test]
+  fn test_catch_panic() {
+    assert_eq!(catch_panic(1, || 2), 2);
+    assert_eq!(catch_panic(1, || panic!("expected")), 1);
+  }
 }
