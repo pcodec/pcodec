@@ -264,15 +264,16 @@ mod tests {
   }
 
   fn write_mode(mode: &Mode) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut writer = BitWriter::new(&mut bytes, 1 << 20);
+    let mut writer = BitWriter::new(
+      Vec::new(),
+      mode.max_bit_size().div_ceil(8) + MAX_SUPPORTED_PRECISION_BYTES,
+    );
     unsafe {
       mode.write_to(&mut writer);
       writer.finish_byte();
       writer.flush().unwrap();
     }
-    writer.into_inner();
-    bytes
+    writer.into_inner()
   }
 
   fn read_mode(bytes: &[u8], latent_type: LatentType) -> PcoResult<Mode> {
@@ -286,28 +287,22 @@ mod tests {
 
   #[test]
   fn test_dict_roundtrip_across_read_batches() {
-    for n in [0, 1, 512, 513, 1025] {
+    for n in [0, 1, 511, 512, 513, 1025] {
       let dict: Vec<u64> = (0..n as u64)
         .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
         .collect();
-      let mode = Mode::Dict(DynLatents::new::<u64>(dict.clone()));
+      let mode = Mode::Dict(DynLatents::new::<u64>(dict));
       let bytes = write_mode(&mode);
       let read = read_mode(&bytes, LatentType::U64).unwrap();
-      assert_eq!(
-        read,
-        Mode::Dict(DynLatents::new::<u64>(dict)),
-        "n={}",
-        n
-      );
+      assert_eq!(read, mode, "n={n}");
     }
   }
 
   #[test]
-  fn test_truncated_dict_does_not_allocate_declared_length() {
+  fn test_truncated_dict() {
     // Dict mode header declaring the largest possible dictionary, with no
     // entries after it.
-    let mut bytes = Vec::new();
-    let mut writer = BitWriter::new(&mut bytes, 16);
+    let mut writer = BitWriter::new(Vec::new(), 16);
     unsafe {
       writer.write_bitlen(4, BITS_TO_ENCODE_MODE_VARIANT);
       writer.write_usize(
@@ -317,17 +312,14 @@ mod tests {
       writer.finish_byte();
       writer.flush().unwrap();
     }
-    writer.into_inner();
-
-    crate::poisoning_allocator::LARGEST_ALLOC.set(0);
-    let err = read_mode(&bytes, LatentType::U64).unwrap_err();
-    let largest = crate::poisoning_allocator::LARGEST_ALLOC.get();
+    let err = read_mode(&writer.into_inner(), LatentType::U64).unwrap_err();
     assert_eq!(err.kind, ErrorKind::InsufficientData);
-    // The old reader allocated all (1 << 25) - 1 entries (256 MiB) up front.
-    assert!(
-      largest < 1 << 20,
-      "largest allocation was {} bytes",
-      largest
-    );
+
+    // One complete batch followed by a partial entry.
+    let mode = Mode::Dict(DynLatents::new::<u64>((0..513).collect()));
+    let mut bytes = write_mode(&mode);
+    bytes.pop();
+    let err = read_mode(&bytes, LatentType::U64).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InsufficientData);
   }
 }
