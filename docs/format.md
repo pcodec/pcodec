@@ -257,7 +257,8 @@ and the deltas `[0, 10, 0]` would decode to the latents `[1, 3, 5, 17, 29]`.
 Let `lookback` be the delta latent variable.
 Mode latents are decoded via `l[i] += l[i - lookback[i]]`.
 
-The decompressor should error if any lookback is 0 or exceeds the window.
+The decompressor should error if any lookback is 0 or exceeds
+`min(1 << window_n_log, state_n + page_n)`.
 
 #### Conv1
 

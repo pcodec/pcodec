@@ -7,7 +7,7 @@ use better_io::BetterBufRead;
 
 use crate::bit_reader::BitReaderBuilder;
 use crate::chunk_latent_decompressor::DynChunkLatentDecompressor;
-use crate::constants::{FULL_BATCH_N, MAX_BATCH_LATENT_VAR_SIZE, OVERSHOOT_PADDING};
+use crate::constants::{FULL_BATCH_N, MAX_BATCH_LATENT_VAR_SIZE, MAX_ENTRIES, OVERSHOOT_PADDING};
 use crate::data_types::number_priv::NumberPriv;
 use crate::data_types::Number;
 use crate::dyn_slices::{DynLatentSlice, DynNumberDst};
@@ -64,6 +64,7 @@ fn make_latent_decompressors(
             page_latent_var_meta.ans_final_state_idxs,
             &cld.delta_encoding,
             delta_state,
+            n,
           );
           DynPageLatentDecompressor::new(pld)
         }
@@ -74,6 +75,11 @@ fn make_latent_decompressors(
 
 impl<R: BetterBufRead> PageDecompressorState<R> {
   pub(crate) fn new(src: R, cd: &ChunkDecompressorInner, n: usize) -> PcoResult<Self> {
+    if n > MAX_ENTRIES {
+      return Err(PcoError::invalid_argument(format!(
+        "page length {n} exceeds the chunk limit of {MAX_ENTRIES}",
+      )));
+    }
     let mut reader_builder = BitReaderBuilder::new(src);
     let page_meta = reader_builder.with_reader(
       cd.meta.exact_page_meta_size() + OVERSHOOT_PADDING,

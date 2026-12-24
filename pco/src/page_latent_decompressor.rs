@@ -67,8 +67,7 @@ force_export!(_FORCE_EXPORT_U64_8, u64, 8);
 #[derive(Clone, Debug)]
 pub struct PageLatentDecompressor<L: Latent> {
   ans_state_idxs: [AnsState; ANS_INTERLEAVING],
-  delta_state: Vec<L>,
-  delta_state_pos: usize,
+  delta_buffer: delta::DeltaBuffer<L>,
 }
 
 impl<L: Latent> PageLatentDecompressor<L> {
@@ -76,14 +75,11 @@ impl<L: Latent> PageLatentDecompressor<L> {
     ans_final_state_idxs: [AnsState; ANS_INTERLEAVING],
     delta_encoding: &LatentVarDeltaEncoding,
     stored_delta_state: Vec<L>,
+    page_n: usize,
   ) -> Self {
-    let (working_delta_state, delta_state_pos) =
-      delta::new_buffer_and_pos(delta_encoding, stored_delta_state);
-
     Self {
       ans_state_idxs: ans_final_state_idxs,
-      delta_state: working_delta_state,
-      delta_state_pos,
+      delta_buffer: delta::new_buffer(delta_encoding, stored_delta_state, page_n),
     }
   }
 
@@ -277,8 +273,8 @@ impl<L: Latent> PageLatentDecompressor<L> {
     let latents = delta::decode(
       &cld.delta_encoding,
       delta_latents,
-      &mut self.delta_state_pos,
-      &mut self.delta_state,
+      pre_delta_len,
+      &mut self.delta_buffer,
       dst,
     )?;
 
@@ -322,6 +318,7 @@ mod micro {
       [0; ANS_INTERLEAVING],
       &LatentVarDeltaEncoding::NoOp,
       Vec::new(),
+      0,
     )
   }
 

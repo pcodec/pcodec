@@ -5,9 +5,10 @@ use std::io::Write;
 use better_io::{BetterBufRead, BetterBufReader};
 
 use crate::chunk_config::{ChunkConfig, DeltaSpec};
-use crate::errors::PcoResult;
+use crate::constants::MAX_ENTRIES;
+use crate::errors::{ErrorKind, PcoResult};
 use crate::wrapped::{FileCompressor, FileDecompressor, PageDecompressor};
-use crate::{PagingSpec, FULL_BATCH_N};
+use crate::{DecompressorScratch, PagingSpec, FULL_BATCH_N};
 
 struct Chunk {
   nums: Vec<u32>,
@@ -126,4 +127,52 @@ fn test_low_level_wrapped() -> PcoResult<()> {
       },
     },
   ])
+}
+
+#[test]
+fn test_wrapped_lookback_small_pages() -> PcoResult<()> {
+  let pages = [1, 40, 257, 300, 4402];
+  let chunks = [Chunk {
+    nums: (0..37_u32)
+      .map(|i| i.wrapping_mul(2654435761))
+      .cycle()
+      .take(pages.iter().sum())
+      .collect(),
+    config: ChunkConfig::default()
+      .with_delta_spec(DeltaSpec::TryLookback)
+      .with_paging_spec(PagingSpec::Exact(pages.to_vec())),
+  }];
+  let compressed = test_wrapped_compress(&chunks, Vec::new())?;
+  let (fd, src) = FileDecompressor::new(compressed.as_slice())?;
+  let (cd, _) = fd.chunk_decompressor::<u32, _>(src)?;
+  assert!(matches!(
+    cd.meta().delta_encoding,
+    crate::metadata::DeltaEncoding::Lookback { config, .. }
+      if config.window_n() > FULL_BATCH_N + config.state_n()
+  ));
+  test_wrapped_decompress(&chunks, compressed.as_slice())
+}
+
+#[test]
+fn test_wrapped_page_length_limit() -> PcoResult<()> {
+  let chunks = [Chunk {
+    nums: vec![1, 2, 3],
+    config: ChunkConfig::default().with_delta_spec(DeltaSpec::NoOp),
+  }];
+  let bytes = test_wrapped_compress(&chunks, Vec::new())?;
+  let (fd, src) = FileDecompressor::new(bytes.as_slice())?;
+  let (mut cd, page) = fd.chunk_decompressor::<u32, _>(src)?;
+  cd.page_decompressor(page, MAX_ENTRIES)?;
+
+  let mut scratch = DecompressorScratch::default();
+  for n in [MAX_ENTRIES + 1, usize::MAX] {
+    let err = cd.page_decompressor(&[][..], n).err().unwrap();
+    assert_eq!(err.kind, ErrorKind::InvalidArgument);
+    let err = cd
+      .page_decompressor_with_scratch(&[][..], n, &mut scratch)
+      .err()
+      .unwrap();
+    assert_eq!(err.kind, ErrorKind::InvalidArgument);
+  }
+  Ok(())
 }

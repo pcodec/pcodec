@@ -98,6 +98,7 @@ impl<T: Number> ChunkDecompressor<T> {
   /// remaining input.
   ///
   /// Will return an error if corruptions or insufficient data are found.
+  /// Returns `InvalidArgument` if `n` exceeds the chunk limit of 2^24 numbers.
   ///
   /// Even though this takes `&mut self`, the page decompressor only mutates the
   /// chunk decompressor's internal scratch buffers and has no effect on the
@@ -118,6 +119,7 @@ impl<T: Number> ChunkDecompressor<T> {
   /// remaining input, using external scratch space.
   ///
   /// Will return an error if corruptions or insufficient data are found.
+  /// Returns `InvalidArgument` if `n` exceeds the chunk limit of 2^24 numbers.
   ///
   /// The benefit of this over
   /// [`Self::page_decompressor`][Self::page_decompressor] is that it requires
