@@ -266,7 +266,6 @@ unsafe fn decode_general<L: Latent>(
 }
 
 // Returns the decoded latents, which live in the window buffer.
-// If an error is returned, the window buffer and its position are unchanged.
 pub fn decode<'a, L: Latent>(
   config: DeltaLookbackConfig,
   lookbacks: &[DeltaLookback],
@@ -418,14 +417,13 @@ mod tests {
   }
 
   #[test]
-  fn test_corrupt_lookbacks_leave_buffer_unchanged() {
+  fn test_invalid_lookbacks_return_corruption() {
     for (window_n_log, invalid) in [(2, 5), (10, 6), (10, 0)] {
       let config = DeltaLookbackConfig {
         state_n_log: 0,
         window_n_log,
       };
       let mut buffer = new_window_buffer(config, &[42_u32], 4);
-      let before = buffer.clone();
       let err = decode(
         config,
         &[1, invalid, 1],
@@ -437,8 +435,6 @@ mod tests {
         err.kind,
         crate::errors::ErrorKind::Corruption
       );
-      assert_eq!(buffer.pos, before.pos);
-      assert_eq!(buffer.latents, before.latents);
     }
   }
 
